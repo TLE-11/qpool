@@ -26,6 +26,18 @@ class ProviderMismatch(CollectorError):
     pass
 
 
+def _provider_mismatch(error, method, params, provider):
+    if method != 'thread/resume' or params.get('modelProvider') != 'openai' or provider == 'openai':
+        return False
+    data = error.get('data')
+    if data is not None:
+        return isinstance(data, dict) and data.get('type') == 'modelProviderMismatch'
+    # Codex 0.177.1 sends only an invalid-request code and this specific message.
+    expected = ("failed to load configuration: Cannot change this thread's model provider "
+                f"from `{provider}` to `openai` on resume.")
+    return error.get('code') == -32600 and error.get('message') == expected
+
+
 def recover(home, provider, model, backup_root, original_provider='openai', *, managed_sessions=None,
             require_owned_aliases=False):
     """Optionally restore only known receipt sessions still using a qpool alias."""
@@ -56,7 +68,7 @@ def recover(home, provider, model, backup_root, original_provider='openai', *, m
             item = events.get(timeout=max(.01, until - time.monotonic()))
             if item.get('id') == ident:
                 if 'error' in item:
-                    if item['error'].get('data', {}).get('type') == 'modelProviderMismatch':
+                    if _provider_mismatch(item['error'], method, params, provider):
                         raise ProviderMismatch('当前 Codex 要求保留聊天原提供方 ID')
                     if 'active writer' in item['error'].get('message', ''):
                         raise CollectorError('旧聊天仍被占用，请结束回复并关闭占用后重试；配置与备份已保留')

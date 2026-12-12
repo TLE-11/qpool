@@ -13,8 +13,7 @@ from .collectors.base import CollectorError
 
 
 def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=None, switch_compact=False,
-           switch_legacy_account=None, switch_binding=None, switch_grant=None, switch_route=None,
-           switch_route_pinned=False):
+           switch_legacy_account=None, switch_plan=None):
     native = handler.server.console.native
     authorization = handler.headers.get('Authorization', '')
     grant = native.grant
@@ -82,10 +81,11 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
         # Compaction may omit model and reuse an already validated session binding.
         if not approval and not legacy and body.get('model') != 'qpool-auto' and not (path.endswith('/compact') and 'model' not in body):
             raise CollectorError('当前 qpool 会话请选择 qpool auto；原模型请在 OpenAI 会话中使用')
-        if switch_binding is not None:
-            from .control import validate_plan_route
-            validate_plan_route(native, switch_grant, switch_route, pinned=switch_route_pinned)
-            binding, session = switch_binding, digest(raw_session)[:16]
+        if switch_plan is not None:
+            from . import control
+            control.validate_plan_route(native, switch_plan['grant'], switch_plan['route'],
+                                        pinned=switch_plan['route_pinned'])
+            binding, session = switch_plan['binding'], digest(raw_session)[:16]
         elif approval:
             binding, session = native.approval_binding(body, handler.headers, approval_account)
         else:
@@ -93,7 +93,8 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             if switch_body is not None:
                 selection['protocol_turn'] = switch_turn
                 selection['legacy_account'] = switch_legacy_account
-            binding, session = native.select(body, handler.headers, path.endswith('/compact') or switch_compact, **selection)
+            binding, session = native.select(body, handler.headers, path.endswith('/compact') or switch_compact,
+                                             defer_migration=True, **selection)
         channel = binding['channel']
         if switch_body is not None:
             from .desktop_switch import validate_target
@@ -121,12 +122,35 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
         if channel['model'] not in adapter.models:
             raise CollectorError('所选模型已不在账号适配器目录中，请调整路由')
         body['model'] = channel['model']
+        # All local checks (including quota after waiting for the adapter)
+        # precede the durable dispatch boundary. Never undo an upstream attempt.
+        move = binding.pop('move_created', None)
+        start = switch_plan and switch_plan['start']
+        publish = move is not None or start is not None or bool(switch_plan and switch_plan['bind_first_compact'])
+        if publish:
+            route = native.active
+            if not route or native.grant != grant:
+                raise CollectorError('入口已停用或更新，请重新打开 Codex')
+            if move is not None:
+                native.migration_channel(profiles.load(), route, channel['account_id'], channel['model'])
+            key = (grant, route['id'], session)
         receipt = secrets.token_hex(12)
         with native.receipts() as conn:
+            if move is not None:
+                native.commit_migration(conn, session, binding, move)
+                if switch_turn:
+                    conn.execute('INSERT OR REPLACE INTO desktop_turns VALUES (?,?,?,?,?)',
+                                 (session, switch_turn, 'qpool', switch_model, digest(switch_identity)))
+            elif publish:
+                native.write_binding(conn, switch_plan['route'], session, binding, switch_legacy_account)
+            if start:
+                control.start_plan(conn, session, switch_identity, *start)
             conn.execute('''INSERT INTO requests
                 (id,session,route,account,model,decision,status,started,decision_id)
                 VALUES (?,?,?,?,?,?,?,?,?)''', (receipt, session, binding['route'], account.get('label', account['id']),
                 channel['model'], binding['decision'], 'running', started, binding.get('decision_id')))
+        if publish:
+            native.bindings.pop(key, None)
         # Never forward the client's native OAuth credentials or arbitrary headers.
         headers = {'Authorization': 'Bearer ' + adapter.key, 'Content-Type': 'application/json',
                    'Accept': 'text/event-stream', 'Accept-Encoding': 'identity'}

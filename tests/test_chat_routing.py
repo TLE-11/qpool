@@ -1,0 +1,342 @@
+"""Exercise chat-local choices on both the HTTP and model-synchronizing desktop paths."""
+import copy
+import json
+import unittest
+from unittest.mock import patch
+
+import test_api_accounts as accounts
+import test_control as control
+import test_desktop_switch as hot
+from qp.native import digest
+
+
+class ChatRoutingTests(unittest.TestCase):
+    setUp = hot.HotSwitchTests.setUp
+    tearDown = hot.HotSwitchTests.tearDown
+    request = hot.HotSwitchTests.request
+    body = hot.HotSwitchTests.body
+    new_turn = hot.HotSwitchTests.new_turn
+    mode = hot.HotSwitchTests.mode
+    completed_receipts = hot.HotSwitchTests.completed_receipts
+    prepare = control.ControlTests.prepare
+    controlled = control.ControlTests.controlled
+    connect_api = accounts.APIAccountTests.connect_api
+    subscription_priority_fixture = accounts.APIAccountTests.subscription_priority_fixture
+    sid = digest('native-session')[:16]
+
+    def post(self, action, status=200, **data):
+        payload = {'session': self.sid, **data}
+        code, raw = self.request(payload, path='/api/sessions/' + action,
+                                 headers={'X-Qpool-Request': '1', 'Authorization': ''})
+        self.assertEqual(status, code, raw)
+
+    def chat(self):
+        self.completed_receipts()
+        return self.native.status()['chats'][self.sid]
+
+    def send(self, body, account, **kwargs):
+        status, raw = self.request(body, **kwargs)
+        self.assertEqual(200, status, raw)
+        # The fixture's two subscriptions have the same display label. Check
+        # which adapter actually received the work, independently of the UI.
+        self.assertEqual('Bearer ' + account, self.requests[-1][2]['Authorization'])
+        self.assertEqual(body['input'], self.requests[-1][1]['input'])
+
+    def subscriptions(self, controlled=False):
+        plus, paid = self.subscription_priority_fixture()
+
+        def distinguish(account, **kwargs):
+            adapter = copy.copy(self.adapter_mock.return_value)
+            adapter.key = account['id']
+            return adapter
+
+        self.adapter_mock.side_effect = distinguish
+        body = self.controlled(self.prepare()) if controlled else self.body()
+        self.send(body, plus)
+        chat = self.chat()
+        self.assertEqual(plus, chat['account_id'])
+        self.assertEqual([self.aid], chat['targets'])
+        return body, {'source_account_id': plus, 'target_account_id': self.aid, 'confirm': True}, paid
+
+    def test_per_chat_mode_is_shared_by_both_entries_and_other_chats_follow_default(self):
+        first = self.body()
+        self.send(first, 'private-adapter-key')
+        self.assertEqual('default', self.chat()['mode'])
+        self.post('mode', mode='native')
+        first['input'].append({'type': 'function_call_output', 'call_id': '1', 'output': 'keep'})
+        self.send(first, 'private-adapter-key')
+        self.send(self.controlled(self.prepare()), 'synthetic-access-secret')
+        self.send(self.body(), 'private-adapter-key', headers={'session_id': 'other'})
+        self.post('mode', mode='qpool')
+        self.mode('native')
+        self.send(self.new_turn(first, '翻译 again'), 'private-adapter-key')
+        self.send(self.controlled(self.prepare(threadId='other')), 'synthetic-access-secret',
+                  headers={'session_id': 'other'})
+        self.post('mode', mode='default')
+        self.send(self.controlled(self.prepare()), 'synthetic-access-secret')
+        self.assertEqual('default', self.chat()['mode'])
+
+    def test_pending_move_skips_tools_and_native_turn_then_survives_quota_exhaustion(self):
+        body, move, _ = self.subscriptions()
+        plus = move['source_account_id']
+        self.post('migrate', **move)
+        self.native.bindings.clear()
+        body['input'].append({'type': 'function_call_output', 'call_id': '1', 'output': 'old tool'})
+        self.send(body, plus)
+        self.post('mode', mode='native')
+        native = self.new_turn(body, 'continue directly')
+        self.send(native, 'synthetic-access-secret')
+        self.assertEqual(self.aid, self.chat()['pending'])
+        self.post('mode', mode='qpool')
+
+        def quota(db, pool, model):
+            return {'state': 'blocked' if pool['account_id'] == plus else 'ready'}
+
+        next_turn = self.new_turn(native, '实现并发算法')
+        with patch('qp.native.pools.evaluate', side_effect=quota):
+            self.send(next_turn, self.aid)
+        self.assertEqual('gpt-test-small', self.requests[-1][1]['model'])
+        self.assertIsNone(self.chat()['pending'])
+        self.native.bindings.clear()
+        self.send(self.new_turn(next_turn, '实现另一个算法'), self.aid)
+        self.assertEqual('gpt-test-large', self.requests[-1][1]['model'])
+        self.assertEqual(self.aid, self.chat()['account_id'])
+
+    def test_control_only_moves_on_execution_and_stale_plans_cannot_move_it_back(self):
+        _, move, _ = self.subscriptions(controlled=True)
+        plus = move['source_account_id']
+        old = self.controlled(self.prepare())
+        self.post('migrate', **move)
+        plan = self.controlled(self.prepare())
+        self.send(plan, plus, path='/switch/v1/responses/compact')
+        chat = self.chat()
+        self.assertEqual((plus, self.aid), (chat['account_id'], chat['pending']))
+        self.send(plan, self.aid)
+        self.assertEqual(502, self.request(old)[0])
+        self.assertEqual(502, self.request(old, path='/switch/v1/responses/compact')[0])
+        self.assertEqual(3, len(self.requests))
+        plan['input'].append({'type': 'function_call_output', 'call_id': '1', 'output': 'new tool'})
+        self.send(plan, self.aid)
+        self.assertEqual(self.aid, self.chat()['account_id'])
+
+    def test_cancel_invalidates_a_prepared_move_and_preserves_original_account(self):
+        _, move, _ = self.subscriptions(controlled=True)
+        self.post('migrate', **move)
+        deferred = self.controlled(self.prepare())
+        self.post('migrate/cancel', 400, target_account_id=move['source_account_id'])
+        self.assertEqual(self.aid, self.chat()['pending'])
+        self.post('migrate/cancel', target_account_id=self.aid)
+        self.assertIsNone(self.chat()['pending'])
+        self.assertEqual(502, self.request(deferred)[0])
+        self.assertEqual(502, self.request(deferred, path='/switch/v1/responses/compact')[0])
+        self.assertEqual(1, len(self.requests))
+        self.send(self.controlled(self.prepare()), move['source_account_id'])
+
+    def test_same_turn_without_control_token_cannot_trigger_pending_move(self):
+        body, move, _ = self.subscriptions(controlled=True)
+        self.post('migrate', **move)
+        self.native.bindings.clear()
+        unmarked = copy.deepcopy(body)
+        unmarked['client_metadata'].pop('x-codex-turn-metadata')
+        unmarked['input'].append({'type': 'function_call_output', 'call_id': 't', 'output': 'keep'})
+        unmarked['client_metadata']['turn_id'] = unmarked['client_metadata']['turn_id'].upper()
+        self.send(unmarked, move['source_account_id'])
+        self.send(unmarked, move['source_account_id'], path='/switch/v1/responses/compact')
+        self.assertEqual(self.aid, self.chat()['pending'])
+        self.send(self.controlled(self.prepare()), self.aid)
+        self.assertIsNone(self.chat()['pending'])
+
+    def test_plan_prepared_before_scheduling_keeps_its_unmarked_tool_on_source(self):
+        _, move, _ = self.subscriptions(controlled=True)
+        body = self.controlled(self.prepare())
+        self.post('migrate', **move)
+        self.send(body, move['source_account_id'])
+        self.native.bindings.clear()
+        body['client_metadata'].pop('x-codex-turn-metadata')
+        body['input'].append({'type': 'function_call_output', 'call_id': 't', 'output': 'old'})
+        self.send(body, move['source_account_id'])
+        self.assertEqual(self.aid, self.chat()['pending'])
+        self.send(self.controlled(self.prepare()), self.aid)
+
+    def test_late_http_tool_cannot_start_a_new_turn_or_consume_a_move(self):
+        first, move, _ = self.subscriptions()
+        current = self.new_turn(first, '翻译 again')
+        self.send(current, move['source_account_id'])
+        self.post('migrate', **move)
+        first['input'].extend([{'type': 'function_call_output', 'call_id': 'old', 'output': 'late'},
+                               {'role': 'developer', 'content': 'tools'}])
+        self.assertEqual(502, self.request(first)[0])
+        self.assertEqual(2, len(self.requests))
+        current['input'].append({'type': 'custom_tool_call_output', 'call_id': 'now', 'output': 'ok'})
+        self.send(current, move['source_account_id'])
+        self.assertEqual(self.aid, self.chat()['pending'])
+
+    def test_discarded_preselection_cannot_replace_the_last_executed_model(self):
+        body, move, _ = self.subscriptions(controlled=True)
+        self.assertEqual('gpt-test-large', self.prepare(text='实现算法')['model'])
+        self.assertEqual('gpt-test-small', self.chat()['model'])
+        self.post('migrate', **move)
+        body['client_metadata'].pop('x-codex-turn-metadata')
+        body['input'].append({'type': 'function_call_output', 'call_id': 't', 'output': 'old'})
+        self.send(body, move['source_account_id'])
+        self.send(self.controlled(self.prepare(text='实现算法')), self.aid)
+        self.assertEqual('gpt-test-small', self.requests[-1][1]['model'])
+
+    def test_migration_requires_an_eligible_primary_account_even_after_publication(self):
+        body, move, _ = self.subscriptions()
+        plus = move['source_account_id']
+        self.post('migrate', **move)
+        self.native.save_route(dict(self.native.active, apply_to_active=True,
+            regular=[plus+'-gpt-test-small', self.small], primary=[plus+'-gpt-test-large']))
+        self.assertEqual(502, self.request(self.new_turn(body, '翻译 again'))[0])
+        self.assertEqual(1, len(self.requests))
+        self.post('migrate/cancel', target_account_id=self.aid)
+        self.assertEqual([], self.chat()['targets'])
+        self.post('migrate', 400, **move)
+        self.send(self.new_turn(body, '实现算法'), plus)
+
+    def test_control_busy_rejects_before_migration_and_allows_retry(self):
+        _, move, _ = self.subscriptions(controlled=True)
+        self.post('migrate', **move)
+        body = self.controlled(self.prepare())
+        with self.native.slots, self.native.slots, self.native.slots, self.native.slots:
+            self.assertEqual(429, self.request(body)[0])
+        self.assertEqual(1, len(self.requests))
+        self.assertEqual(move['source_account_id'], self.chat()['account_id'])
+        self.assertEqual(self.aid, self.chat()['pending'])
+        self.send(body, self.aid)
+        self.assertIsNone(self.chat()['pending'])
+
+    def check_quota_loss(self, controlled):
+        first, move, _ = self.subscriptions()
+        self.post('migrate', **move)
+        body = self.controlled(self.prepare()) if controlled else self.new_turn(first, 'next')
+        with patch('qp.native.pools.evaluate', return_value={'state': 'ready'}) as quota:
+            def exhausted():
+                quota.return_value = {'state': 'blocked'}
+            with patch.object(self.adapter_mock.return_value, 'ensure', side_effect=exhausted):
+                status, raw = self.request(body)
+        self.assertEqual(502, status)
+        self.assertIn('额度不可用', json.loads(raw)['error']['message'])
+        self.assertEqual(1, len(self.requests))
+        self.assertEqual(move['source_account_id'], self.chat()['account_id'])
+        self.post('migrate/cancel', target_account_id=self.aid)
+
+    def test_control_quota_loss_while_waiting_for_adapter_keeps_original_binding(self):
+        self.check_quota_loss(True)
+
+    def test_http_quota_loss_while_waiting_for_adapter_keeps_original_binding(self):
+        self.check_quota_loss(False)
+
+    def test_first_compaction_does_not_block_a_replanned_first_question(self):
+        body = self.controlled(self.prepare())
+        self.send(body, 'private-adapter-key', path='/switch/v1/responses/compact')
+        self.native.bindings.clear()
+        replacement = self.controlled(self.prepare(text='实现算法'))
+        self.send(replacement, 'private-adapter-key')
+        self.assertEqual('gpt-test-large', self.chat()['model'])
+
+    def test_old_token_only_binding_can_still_resolve_unmarked_callbacks(self):
+        body, move, _ = self.subscriptions(controlled=True)
+        token = json.loads(body['client_metadata'].pop('x-codex-turn-metadata'))['qpool_control_plan']
+        with self.native.receipts() as db:
+            binding = json.loads(db.execute('SELECT binding FROM session_bindings').fetchone()[0])
+            binding.pop('control_token', None)
+            binding['turn'] = token
+            db.execute('UPDATE session_bindings SET binding=?', (json.dumps(binding),))
+        self.native.bindings.clear()
+        self.post('migrate', **move)
+        body['input'].append({'type': 'function_call_output', 'call_id': 'old', 'output': 'ok'})
+        self.send(body, move['source_account_id'])
+        self.assertEqual(self.aid, self.chat()['pending'])
+
+    def test_sent_control_move_stays_on_target_after_upstream_failure(self):
+        _, move, _ = self.subscriptions(controlled=True)
+        self.post('migrate', **move)
+        body = self.controlled(self.prepare())
+        self.failure = True
+        self.assertEqual(429, self.request(body)[0])
+        self.assertEqual(2, len(self.requests))
+        self.assertEqual('Bearer ' + self.aid, self.requests[-1][2]['Authorization'])
+        self.assertEqual(self.aid, self.chat()['account_id'])
+        self.assertIsNone(self.chat()['pending'])
+        self.failure = False
+        self.send(body, self.aid)
+
+    def test_both_precompactions_keep_source_accounts_before_switching(self):
+        _, move, _ = self.subscriptions(controlled=True)
+        self.post('migrate', **move)
+        self.post('mode', mode='native')
+        large = self.controlled(self.prepare())
+        self.send(large, 'synthetic-access-secret')
+        self.post('mode', mode='qpool')
+        small = self.controlled(self.prepare())
+        self.assertNotEqual(large['model'], small['model'])
+        compact = '/switch/v1/responses/compact'
+        self.send(dict(small, model=large['model']), 'synthetic-access-secret', path=compact)
+        self.send(small, move['source_account_id'], path=compact)
+        self.assertEqual(self.aid, self.chat()['pending'])
+        self.send(small, self.aid)
+        self.send(small, self.aid, path=compact)
+        self.assertIsNone(self.chat()['pending'])
+
+    def test_unmarked_callback_rejects_wrong_model_or_missing_plan(self):
+        body, move, _ = self.subscriptions(controlled=True)
+        self.post('migrate', **move)
+        body['client_metadata'].pop('x-codex-turn-metadata')
+        self.assertEqual(502, self.request(dict(body, model='gpt-test-large'))[0])
+        wrong = dict(body['client_metadata'], thread_id='another-chat')
+        self.assertEqual(502, self.request(dict(body, client_metadata=wrong))[0])
+        with patch.object(self.native, 'grant', 'replacement'):
+            self.assertEqual(502, self.request(body)[0])
+        with self.native.receipts() as db:
+            db.execute('DELETE FROM control_plans WHERE session=?', (self.sid,))
+        self.assertEqual(502, self.request(body)[0])
+        self.assertEqual(1, len(self.requests))
+        self.assertEqual(self.aid, self.chat()['pending'])
+        self.assertEqual(move['source_account_id'], self.chat()['account_id'])
+
+    def test_control_rechecks_target_and_grant_before_committing(self):
+        _, move, _ = self.subscriptions(controlled=True)
+        self.post('migrate', **move)
+        deferred = self.controlled(self.prepare())
+        with patch('qp.native.pools.evaluate', return_value={'state': 'blocked'}):
+            self.assertEqual(502, self.request(deferred)[0])
+        self.assertEqual(move['source_account_id'], self.chat()['account_id'])
+        with patch.object(self.native, 'validate_migration_target', side_effect=lambda _: self.native.disable()):
+            self.assertEqual(502, self.request(deferred)[0])
+        self.assertEqual(1, len(self.requests))
+        self.assertEqual(move['source_account_id'], self.chat()['account_id'])
+        self.assertEqual(self.aid, self.chat()['pending'])
+
+    def test_invalid_move_and_unavailable_target_never_replay_or_spend_on_api(self):
+        body, move, paid = self.subscriptions()
+        for change in ({'confirm': False}, {'source_account_id': paid}, {'target_account_id': paid}):
+            self.post('migrate', 400, **dict(move, **change))
+        self.assertIsNone(self.chat()['pending'])
+        self.post('migrate', **move)
+
+        def quota(db, pool, model):
+            return {'state': 'blocked' if pool['account_id'] == self.aid else 'ready'}
+
+        with patch('qp.native.pools.evaluate', side_effect=quota):
+            self.assertEqual(502, self.request(self.new_turn(body, 'next'))[0])
+        self.assertEqual(1, len(self.requests))
+        self.assertEqual(move['source_account_id'], self.chat()['account_id'])
+
+    def test_cli_and_foreign_native_login_cannot_change_desktop_chat(self):
+        _, move, _ = self.subscriptions()
+        body = dict(self.body(), model='qpool-auto')
+        self.assertEqual(200, accounts.APIAccountTests.request(self, body, headers={'session_id': 'cli'})[0])
+        cli = digest('cli')[:16]
+        self.post('mode', 400, session=cli, mode='native')
+        self.post('migrate', 400, session=cli, **move)
+        original = (self.home / 'auth.json').read_bytes()
+        (self.home / 'auth.json').write_text(json.dumps({'tokens': {
+            'account_id': 'other-subject', 'access_token': 'other-synthetic-token'}}))
+        self.post('mode', 400, mode='native')
+        self.post('migrate', 400, **move)
+        (self.home / 'auth.json').write_bytes(original)
+        chat = self.chat()
+        self.assertEqual('default', chat['mode'])
+        self.assertIsNone(chat['pending'])

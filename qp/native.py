@@ -26,7 +26,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-from . import ledger, pools, profiles, routing, decisions, openai_account, model_catalog, desktop
+from . import ledger, pools, profiles, routing, decisions, openai_account, model_catalog, desktop, candidates, chat_routing
 from .collectors import codex
 from .collectors.base import CollectorError
 from .db import Database
@@ -236,6 +236,8 @@ class Native:
             conn.execute('''CREATE TABLE IF NOT EXISTS desktop_turns
                 (session TEXT PRIMARY KEY, turn TEXT NOT NULL, mode TEXT NOT NULL,
                  model TEXT NOT NULL, subject TEXT NOT NULL)''')
+            conn.execute('''CREATE TABLE IF NOT EXISTS chat_modes
+                (session TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('native','qpool')))''')
             conn.execute('''CREATE TABLE IF NOT EXISTS control_plans
                 (token TEXT PRIMARY KEY, session TEXT NOT NULL, subject TEXT NOT NULL,
                  detail TEXT NOT NULL, created REAL NOT NULL)''')
@@ -500,12 +502,17 @@ class Native:
             self.logins[ident] = (process, time.monotonic())
         return {'id': ident, 'status': 'waiting', 'message': '请在 Codex 打开的浏览器中完成登录，然后点击重新发现。'}
 
-    def save_route(self, data):
+    @staticmethod
+    def parse_route(data, config):
+        if not isinstance(data, dict) or not isinstance(data.get('name'), str):
+            raise CollectorError('请填写路由名称')
+        strategy = data.get('account_strategy', 'ordered')
+        if strategy not in ('ordered', 'earliest_reset'):
+            raise CollectorError('请选择有效的账号顺序')
         name = data.get('name', '').strip()
         mode = data.get('mode')
         if not name or len(name) > 60 or mode not in ('fixed', 'local', 'decider', 'model'):
             raise CollectorError("填写路由名称并选择有效策略")
-        config = profiles.load()
         channels = {c['id']: c for c in config['channels'] if c.get('type') == 'native' and c.get('available', True)}
         groups = {}
         for key in ('regular', 'primary'):
@@ -535,14 +542,54 @@ class Native:
             primary_accounts = {channels[c]['account_id'] for c in groups['primary']}
             if not regular_accounts & primary_accounts:
                 raise CollectorError("自动路由的两组至少需要一个共同账号，避免会话中途迁移账号")
+        route = {'name': name, 'mode': mode, 'allow_api': allow_api, **groups}
+        if decision_settings is not None:
+            route['decision'] = decision_settings
+        # Omit the default to preserve fingerprints of existing routes and bindings.
+        if strategy != 'ordered':
+            route['account_strategy'] = strategy
+        return route
+
+    @staticmethod
+    def local_group(text):
+        # Conservative local fallback, explicitly not an LLM classifier.
+        simple = len(text) <= 800 and bool(re.search(r'翻译|translate|总结|摘要|summari[sz]e|润色|改写|拼写|格式化|你好|hello|只回复|reply.*only', text, re.I))
+        complex_task = bool(re.search(r'架构|重构|安全|并发|迁移|实现|修复|debug|implement|refactor|security|design|terminal|shell|tool|运行|执行|文件|代码|算法', text, re.I))
+        group = 'regular' if simple and not complex_task else 'primary'
+        why = '本地规则：简单文字任务' if group == 'regular' else '本地规则：复杂或不确定任务走主力'
+        return group, why
+
+    def preview_route(self, data):
+        config = profiles.load()
+        route = self.parse_route(data.get('route'), config)
+        group = data.get('group')
+        if 'task' in data:
+            text = data['task']
+            if route['mode'] != 'local' or not isinstance(text, str) or not text.strip() or len(text.encode()) > 16000:
+                raise CollectorError('仅本地规则可试算任务文本，请输入 1 至 16000 字节的任务')
+            group, _ = self.local_group(text)
+        if group not in ('primary', 'regular') or (route['mode'] == 'fixed' and group != 'primary'):
+            raise CollectorError('请选择当前方案支持的模型组')
+        self.catalog(route, write=False)
+        conn = sqlite3.connect(self.db_path.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute('BEGIN')
+            _, error, options = candidates.choose(config, conn, route, group)
+            return {'options': options, 'error': error, 'group': group}
+        finally:
+            conn.close()
+
+    def save_route(self, data):
         with self.lock:
+            route = self.parse_route(data, profiles.load())
             raw = self.data()
             ident = data.get('id') or secrets.token_hex(6)
             if data.get('id') and ident not in {r['id'] for r in raw['routes']}:
                 raise CollectorError("路由不存在")
-            route = {'id': ident, 'name': name, 'mode': mode, 'allow_api': allow_api, **groups}
-            if decision_settings is not None:
-                route['decision'] = decision_settings
+            if data.get('require_inactive') and self.active and self.active['id'] == ident:
+                raise CollectorError('该方案已启用，请刷新后应用到当前方案')
+            route['id'] = ident
             raw['routes'] = [r for r in raw['routes'] if r['id'] != ident] + [route]
             self.catalog(route, write=False)
             if data.get('apply_to_active') is True:
@@ -551,10 +598,12 @@ class Native:
                 # Prevent a new gateway request from starting during publication.
                 # Existing requests must finish, including adapter/stream cleanup.
                 with self.selection_lock:
-                    if any(k[0] == 'request' for k in self.turn_locks):
+                    if any(k[0] in ('request', 'control-prepare') for k in self.turn_locks):
                         raise CollectorError('仍有请求运行，未发布；请等待请求结束')
                     old = self.active
                     old_hash = digest(json.dumps(old, sort_keys=True))
+                    if 'expected_revision' in data and data['expected_revision'] != old_hash:
+                        raise CollectorError('当前路由已被修改，请刷新后重新编辑')
                     new_hash = digest(json.dumps(route, sort_keys=True))
                     files = [self.path, self.root/'catalog.json', self.root/'desktop-route.json']
                     before = {p:p.read_text() if p.exists() else None for p in files}
@@ -683,32 +732,36 @@ class Native:
         return {'disabled': True}
 
     def status(self):
+        active = self.active
         with self.receipts() as conn:
             rows = [dict(row) for row in conn.execute('SELECT * FROM requests ORDER BY started DESC LIMIT 100')]
             legacy_sessions = {row['session']: json.loads(row['binding'] or '{}').get('automatic_account') is True
                                for row in conn.execute('SELECT session,binding FROM legacy_bindings')}
             migrations = {row['session']: dict(row) for row in conn.execute(
                 'SELECT session,source,target,state FROM legacy_migrations')}
+            chats = chat_routing.chat_status(conn, active, migrations)
             judgments = [dict(json.loads(row['detail']), id=row['id'], created=row['created'],
                          route=row['route'], session=row['session'], scope=row['scope']) for row in
                          conn.execute('SELECT * FROM decisions ORDER BY created DESC LIMIT 100')]
         for row in rows:
             row['migration'] = migrations.get(row['session'])
-            row['account_policy'] = ('原生审批：保留登录账号，不参与 Plus 优先' if row['route'] == 'Codex native approval'
+            row['account_policy'] = ('原生直通：使用当前 Codex 登录账号' if row['entry_mode'] == 'native'
+                                     else '原生审批：保留登录账号，不参与 Plus 优先' if row['route'] == 'Codex native approval'
                                      else '已授权账号迁移；实际执行账号以本条回执为准' if row['migration']
-                                     else '自动路由：首次按方案顺序选账号，后续保持该账号' if legacy_sessions.get(row['session'])
+                                     else '自动路由：首次按方案策略选账号，后续保持该账号' if legacy_sessions.get(row['session'])
                                      else '原生聊天：保留原账号，不参与 Plus 优先' if row['session'] in legacy_sessions
-                                     else '自动路由：首次按方案顺序选账号，后续保持该账号')
+                                     else '自动路由：首次按方案策略选账号，后续保持该账号')
         for ident, (process, since) in list(self.logins.items()):
             if process.poll() is None and time.monotonic() - since > 600:
                 process.terminate()
-        return {'routes': self.data()['routes'], 'active': self.active, 'audit_error': self.audit_error,
-                'entry_command': shlex.quote(str(self.root / 'codex-qpool')) if self.active else None,
+        return {'routes': self.data()['routes'], 'active': active, 'audit_error': self.audit_error,
+                'active_revision': digest(json.dumps(active, sort_keys=True)) if active else None,
+                'entry_command': shlex.quote(str(self.root / 'codex-qpool')) if active else None,
                 'codex_installed': bool(shutil.which('codex')),
                 'adapter_installed': bool(shutil.which('CLIProxyAPI') or shutil.which('cliproxyapi')),
                 'api_key_directory': str(self.root / 'api-keys'),
                 'desktop': desktop.status(self),
-                'sessions': rows, 'decisions': judgments}
+                'sessions': rows, 'decisions': judgments, 'chats': chats}
 
     def refresh(self, aid, *, deadline=None):
         db = Database(self.db_path)
@@ -760,41 +813,59 @@ class Native:
                 if slot[1] == 0:
                     self.turn_locks.pop(key, None)
 
+    @contextmanager
+    def migration_guard(self, sid):
+        # Serialize the console with desktop HTTP, deferred preselection and
+        # legacy HTTP. Never hold a SQLite transaction while waiting for a turn.
+        with self.turn_lock(('desktop-switch', sid)), self.turn_lock(('control-prepare', sid)):
+            with self.turn_lock(('request', sid)):
+                yield
+
     def schedule_migration(self, data):
-        """Explicit subscription migration; authentication identity never changes."""
-        sid, target = data.get('session'), data.get('target_account_id')
-        if data.get('confirm') is not True or not isinstance(sid, str) or not re.fullmatch('[0-9a-f]{16}', sid):
-            raise CollectorError('请选择会话和目标订阅账号，并确认原地迁移')
-        # Same lock as the entire gateway request, not just model selection.
-        with self.turn_lock(('request', sid)):
+        """Only the execution subscription changes. Native login and approvals stay put."""
+        sid, target = chat_routing.session_id(data), data.get('target_account_id')
+        if data.get('confirm') is not True or not isinstance(target, str):
+            raise CollectorError('请选择目标订阅账号，并确认原地迁移')
+        with self.migration_guard(sid):
             route, grant = self.active, self.grant
             if not route or not grant:
                 raise CollectorError('请先启用原聊天的路由方案')
+            revision = digest(json.dumps(route, sort_keys=True))
             with self.receipts() as conn:
                 saved = conn.execute('SELECT * FROM legacy_bindings WHERE session=?', (sid,)).fetchone()
+                legacy = saved is not None
+                pin = conn.execute('SELECT turn,mode FROM desktop_turns WHERE session=?', (sid,)).fetchone()
+                if not legacy or pin:
+                    chat_routing.check_owner(self, conn, sid)
+                if not legacy:
+                    saved = conn.execute('SELECT * FROM session_bindings WHERE session=?', (sid,)).fetchone()
                 prior = conn.execute('SELECT * FROM legacy_migrations WHERE session=?', (sid,)).fetchone()
                 running = conn.execute("SELECT 1 FROM requests WHERE session=? AND status='running'", (sid,)).fetchone()
             if not saved or not saved['binding'] or (prior and prior['state'] != 'selected') or running:
                 raise CollectorError('会话尚未绑定、已有迁移计划或仍有请求运行，未修改')
             binding = json.loads(saved['binding'])
-            if saved['route'] != route['id'] or type(binding.get('user_count')) is not int:
+            if saved['route'] != (route['id'] if legacy else revision) or type(binding.get('user_count')) is not int:
                 raise CollectorError('原路由或用户轮次边界未确认，未修改')
+            # Older control plans stored their token in place of the protocol UUID.
+            if pin and pin['mode'] == 'qpool' and pin['turn'] != binding['turn'] and 'control_token' not in binding:
+                binding['control_turn'] = pin['turn']
             config = profiles.load()
-            source = saved['account']  # Native authentication identity stays fixed.
             execution_source = binding['channel']['account_id']
-            if (execution_source == target or
-                    config['accounts'].get(target, {}).get('agent') != 'codex' or
-                    config['accounts'].get(source, {}).get('agent') != 'codex' or
-                    config['accounts'].get(execution_source, {}).get('agent') != 'codex'):
+            # The original table uses source for the legacy login. New desktop
+            # sessions keep the login subject in desktop_turns independently.
+            source = saved['account'] if legacy else execution_source
+            if data.get('source_account_id', execution_source) != execution_source:
+                raise CollectorError('当前执行账号已变化，请刷新后确认')
+            if (execution_source == target or any(config['accounts'].get(aid, {}).get('agent') != 'codex'
+                                                  for aid in (target, source, execution_source))):
                 raise CollectorError('仅支持显式迁移到另一个已接入的订阅账号')
             if prior:
-                if (prior['source'] != source or prior['target'] != execution_source or
-                        prior['route'] != digest(json.dumps(route, sort_keys=True))):
+                if ((legacy and prior['source'] != source) or prior['target'] != execution_source
+                        or prior['route'] != revision):
                     raise CollectorError('原生身份或当前执行账号与迁移记录不一致，未修改')
             elif execution_source != source and binding.get('automatic_account') is not True:
                 raise CollectorError('当前执行账号与原生绑定不一致，未修改')
-            # Migration verifies the source identity, not its remaining quota:
-            # an exhausted source is exactly when an explicit move is useful.
+            # Only the target needs remaining quota.
             profiles.credentials(config['accounts'][source], codex)
             if execution_source != source:
                 profiles.credentials(config['accounts'][execution_source], codex)
@@ -804,25 +875,50 @@ class Native:
                 if self.active != route or self.grant != grant:
                     raise CollectorError('检查期间路由已变化，未修改')
                 with self.receipts() as conn:
-                    # previous_binding separately persists the execution source;
-                    # source remains the authentication identity for old readers.
-                    conn.execute('''INSERT INTO legacy_migrations VALUES (?,?,?,?,?,?,?,?)
-                        ON CONFLICT(session) DO UPDATE SET source=excluded.source,target=excluded.target,
-                        route=excluded.route,previous_binding=excluded.previous_binding,
-                        user_count=excluded.user_count,state=excluded.state,created=excluded.created''',
-                        (sid, source, target, digest(json.dumps(route, sort_keys=True)), saved['binding'],
-                         binding['user_count'], 'pending', time.time()))
-            return {'session': sid, 'state': 'pending', 'auth_account': source,
+                    conn.execute("INSERT OR REPLACE INTO legacy_migrations VALUES (?,?,?,?,?,?,?,?)",
+                                 (sid, source, target, revision, json.dumps(binding),
+                                  binding['user_count'], 'pending', time.time()))
+            return {'session': sid, 'state': 'pending', 'auth_account': source if legacy else None,
                     'execution_source': execution_source, 'target_account': target,
-                    'message': '已安排：下一个可识别的新用户轮次切换；历史、原生登录和审批保持不变'}
+                    'message': '已安排在下一次新的 qpool 提问切换，原生登录和审批保持不变'}
+
+    def cancel_migration(self, data):
+        sid = chat_routing.session_id(data)
+        with self.migration_guard(sid), self.receipts() as conn:
+            row = conn.execute('SELECT * FROM legacy_migrations WHERE session=?', (sid,)).fetchone()
+            if not row or row['state'] != 'pending' or row['target'] != data.get('target_account_id'):
+                raise CollectorError('待切换的账号已变化，请刷新后确认')
+            if conn.execute('SELECT 1 FROM desktop_turns WHERE session=?', (sid,)).fetchone():
+                chat_routing.check_owner(self, conn, sid)
+            previous = json.loads(row['previous_binding'])
+            account = previous['channel']['account_id']
+            # A legacy login may already execute on a different, explicitly
+            # selected subscription. Preserve that authorization on cancellation.
+            if row['source'] != account and not previous.get('automatic_account'):
+                conn.execute("UPDATE legacy_migrations SET state='selected', target=? WHERE session=?", (account, sid))
+            else:
+                conn.execute('DELETE FROM legacy_migrations WHERE session=?', (sid,))
+        return {'session': sid, 'state': 'cancelled'}
+
+    @staticmethod
+    def commit_migration(conn, sid, moved, created):
+        changed = conn.execute("""UPDATE legacy_migrations SET state='selected'
+                                  WHERE session=? AND state='pending' AND target=? AND created=?""",
+                               (sid, moved['channel']['account_id'], created))
+        if changed.rowcount != 1:
+            raise CollectorError('迁移计划已撤销或变更，未切换账号')
+        payload = json.dumps(moved)
+        legacy = conn.execute('UPDATE legacy_bindings SET binding=? WHERE session=?', (payload, sid))
+        current = conn.execute('UPDATE session_bindings SET binding=? WHERE session=?', (payload, sid))
+        if legacy.rowcount + current.rowcount != 1:
+            raise CollectorError('未找到唯一的会话绑定，未切换账号')
 
     @staticmethod
     def migration_channel(config, route, target, model):
-        route_accounts = {c['account_id'] for c in config['channels']
-                          if c['id'] in route['regular'] + route['primary']}
+        if target not in candidates.primary_accounts(config, route):
+            raise CollectorError('目标订阅没有可用的主力组模型，无法继续自动路由')
         channel = next((c for c in config['channels'] if c['account_id'] == target and c['model'] == model
-                        and target in route_accounts and c.get('type') == 'native'
-                        and c.get('available', True)), None)
+                        and c.get('type') == 'native' and c.get('available', True)), None)
         if channel is None:
             raise CollectorError('目标订阅未提供原模型或不在当前方案中，未切换账号')
         return channel
@@ -835,7 +931,8 @@ class Native:
         if channel['model'] not in adapter.models:
             raise CollectorError('目标适配器尚未提供原模型，保留原账号绑定')
 
-    def select(self, body, headers, compact=False, legacy_account=None, protocol_turn=None):
+    def select(self, body, headers, compact=False, legacy_account=None, protocol_turn=None,
+               preselect=False, defer_migration=False):
         """Pin tool continuations; never silently replay a request on another model."""
         route = self.active
         if not route:
@@ -891,7 +988,11 @@ class Native:
                 with self.receipts() as conn:
                     if conn.execute('SELECT 1 FROM legacy_bindings WHERE session=?', (sid,)).fetchone():
                         raise CollectorError('此聊天已绑定原生入口，请使用原入口继续')
-            binding = self.bindings.get(key)
+                    migration = conn.execute(
+                        "SELECT * FROM legacy_migrations WHERE session=? AND state='pending'", (sid,)).fetchone()
+                    if migration and not protocol_turn:
+                        raise CollectorError('此聊天有待切换的订阅，请从常驻桌面入口继续')
+            binding = None if preselect else self.bindings.get(key)
             automatic_account = False
             if not legacy_account and not binding:
                 with self.receipts() as conn:
@@ -955,6 +1056,9 @@ class Native:
                     seen = conn.execute("SELECT 1 FROM requests WHERE session=? AND COALESCE(entry_mode,'qpool')!='native' LIMIT 1", (sid,)).fetchone()
                 if seen and not verified_legacy:
                     raise CollectorError('此会话的路由绑定已失效，请新建会话；不会跨账号迁移已有上下文')
+            if migration and not legacy_account and (not binding or migration['source'] != binding['channel']['account_id']
+                    or migration['route'] != digest(json.dumps(route, sort_keys=True))):
+                raise CollectorError('迁移的执行账号或路由已变化，未切换账号')
             if (migration and migration['state'] == 'pending' and binding and not continuation and has_task
                     and (turn != binding['turn'] if protocol_turn else
                          (len(users) > migration['user_count'] and
@@ -966,12 +1070,15 @@ class Native:
                 self.validate_migration_target(channel)
                 moved = dict(binding, turn=turn, user_count=len(users), channel=channel,
                              decision='已授权原地迁移：保留历史与原模型，执行账号切至目标订阅', decision_id=None)
+                moved.pop('control_token', None)
+                if preselect or defer_migration:
+                    # Neither a prepared turn nor local gateway admission is an execution.
+                    return dict(moved, move_created=migration['created']), sid
                 with self.selection_lock:
                     if self.grant != key[0]:
                         raise CollectorError('入口已变化，未切换账号')
                     with self.receipts() as conn:
-                        conn.execute('UPDATE legacy_migrations SET state=? WHERE session=?', ('selected', sid))
-                        conn.execute('UPDATE legacy_bindings SET binding=? WHERE session=?', (json.dumps(moved), sid))
+                        self.commit_migration(conn, sid, moved, migration['created'])
                     self.bindings[key] = moved
                 return moved, sid
             if binding and (continuation or binding['turn'] == turn) and (not manual or requested == binding['channel']['model']):
@@ -1010,82 +1117,41 @@ class Native:
                 else:
                     group, why = 'primary', '当前任务没有可评分文字，使用主力组'
             else:
-                # Conservative local fallback, explicitly not an LLM classifier.
-                simple = len(text) <= 800 and bool(re.search(r'翻译|translate|总结|摘要|summari[sz]e|润色|改写|拼写|格式化|你好|hello|只回复|reply.*only', text, re.I))
-                complex_task = bool(re.search(r'架构|重构|安全|并发|迁移|实现|修复|debug|implement|refactor|security|design|terminal|shell|tool|运行|执行|文件|代码|算法', text, re.I))
-                group = 'regular' if simple and not complex_task else 'primary'
-                why = '本地规则：简单文字任务' if group == 'regular' else '本地规则：复杂或不确定任务走主力'
+                group, why = self.local_group(text)
             config = profiles.load()
-            ids = route['primary'] if group == 'primary' else route['regular'] + route['primary']
-            if manual:
-                ids = [c['id'] for c in config['channels'] if c['account_id'] == execution_account and c['model'] == requested]
-            by_id = {c['id']: c for c in config['channels']}
-            account_order = list(dict.fromkeys(by_id[i]['account_id'] for i in ids if i in by_id))
-            channels = [c for c in config['channels'] if c['id'] in ids and c.get('type') == 'native' and c.get('available', True)]
-            primary_accounts = {c['account_id'] for c in channels if c['id'] in route['primary']}
-            channels = [c for c in channels if (manual or c['account_id'] in primary_accounts)
-                        and (not execution_account or c['account_id'] == execution_account)
-                        and (not binding or c['account_id'] == binding['channel']['account_id'])]
-            candidates = []
-            subscription_unknown = False
-            refreshed = set()
             db = Database(self.db_path)
             try:
-                for c in channels:
-                    pool = config['pools'][c['pool_id']]
-                    account = config['accounts'][c['account_id']]
-                    if account['agent'] == 'openai_api':
-                        if route.get('allow_api') and account.get('paid_enabled') is True:
-                            candidates.append(c)
-                        continue
-                    if pool['kind'] != 'subscription':
-                        continue
-                    verdict = pools.evaluate(db, pool, c['model'])
-                    if verdict['state'] == 'unknown' and c['account_id'] not in refreshed:
-                        refreshed.add(c['account_id'])
-                        try:
-                            self.refresh(c['account_id'])
-                        except CollectorError:
-                            subscription_unknown = True
-                            continue
-                        verdict = pools.evaluate(db, pool, c['model'])
-                    if verdict['state'] == 'unknown':
-                        subscription_unknown = True
-                    if verdict['state'] == 'ready':
-                        candidates.append(c)
+                selected, error, _ = candidates.choose(
+                    config, db, route, group,
+                    bound_account=binding['channel']['account_id'] if binding else execution_account,
+                    manual_model=requested if manual else None, refresh=self.refresh)
             finally:
                 db.close()
-            if not candidates:
-                raise CollectorError("没有符合路由的可用账号，请同步额度、模型或检查 API 计费许可")
-            if binding:
-                candidates = [c for c in candidates if c['account_id'] == binding['channel']['account_id']]
-                if not candidates:
-                    raise CollectorError("当前会话的账号额度或模型不可用，请新建会话以重新选择账号")
-            # Account priority wins over regular-vs-primary preference. A usable
-            # Plus primary must precede Pro regular when Plus was ordered first.
-            candidates.sort(key=lambda c: (config['accounts'][c['account_id']]['agent'] == 'openai_api',
-                                           account_order.index(c['account_id']), ids.index(c['id'])))
-            selected = candidates[0]
-            if config['accounts'][selected['account_id']]['agent'] == 'openai_api' and subscription_unknown:
-                raise CollectorError('订阅额度尚未确认，暂不转入付费 API；请稍后重试额度同步')
+            if selected is None:
+                raise CollectorError(error)
             binding = {'turn': turn, 'user_count': len(users), 'channel': selected, 'decision': why, 'route': route['name'],
                        'decision_id': judgment['id'] if judgment else None}
             if automatic_account:
                 binding['automatic_account'] = True
-            self.store_binding(key, route, sid, binding, legacy_account)
+            if not preselect:
+                self.store_binding(key, route, sid, binding, legacy_account)
             return binding, sid
+
+    @staticmethod
+    def write_binding(conn, route, sid, binding, legacy_account):
+        if legacy_account:
+            conn.execute('''INSERT INTO legacy_bindings VALUES (?,?,?,?) ON CONFLICT(session)
+                            DO UPDATE SET route=excluded.route, binding=excluded.binding''',
+                         (sid, legacy_account, route['id'], json.dumps(binding)))
+        else:
+            conn.execute('INSERT OR REPLACE INTO session_bindings VALUES (?,?,?)',
+                         (sid, digest(json.dumps(route, sort_keys=True)), json.dumps(binding)))
 
     def store_binding(self, key, route, sid, binding, legacy_account):
         with self.selection_lock:
             if key[0] == self.grant:
-                if legacy_account:
-                    with self.receipts() as conn:
-                        conn.execute('INSERT INTO legacy_bindings VALUES (?,?,?,?) ON CONFLICT(session) DO UPDATE SET route=excluded.route, binding=excluded.binding',
-                                     (sid, legacy_account, route['id'], json.dumps(binding)))
-                else:
-                    with self.receipts() as conn:
-                        conn.execute('INSERT OR REPLACE INTO session_bindings VALUES (?,?,?)',
-                                     (sid, digest(json.dumps(route, sort_keys=True)), json.dumps(binding)))
+                with self.receipts() as conn:
+                    self.write_binding(conn, route, sid, binding, legacy_account)
                 if len(self.bindings) >= 1024:
                     self.bindings.pop(next(iter(self.bindings)))
                 self.bindings[key] = binding

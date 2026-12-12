@@ -9,7 +9,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from . import ledger, pools, profiles, routing, desktop
+from . import ledger, pools, profiles, routing, desktop, chat_routing
 from .native import Native
 from .collectors.base import CollectorError
 from .db import Database, default_db_path
@@ -238,12 +238,19 @@ class Handler(BaseHTTPRequestHandler):
                 result = app.native.connect_api(data)
             elif path == "/api/models/sync":
                 result = app.native.sync_models(data.get('account_id'))
+            elif path == "/api/routes/preview":
+                result = app.native.preview_route(data)
             elif path == "/api/routes/save":
                 result = app.native.save_route(data)
             elif path == "/api/routes/apply":
                 result = app.native.save_route(dict(data, apply_to_active=True))
             elif path == "/api/agent/enable":
                 result = app.native.enable(data.get("route_id"))
+            elif path == "/api/sessions/mode":
+                with app.config_lock:
+                    result = chat_routing.set_mode(app.native, data)
+            elif path == "/api/sessions/migrate/cancel":
+                result = app.native.cancel_migration(data)
             elif path == "/api/sessions/migrate":
                 result = app.native.schedule_migration(data)
             elif path == "/api/agent/launch":
