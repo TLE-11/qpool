@@ -2,12 +2,14 @@
 import http.client
 import json
 import os
+import sqlite3
+from datetime import timedelta
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 import test_native as foundation
-from qp import openai_account, profiles
+from qp import ledger, openai_account, profiles
 from qp.collectors.base import CollectorError
 
 KEY = 'sk-synthetic-existing-key-for-tests-only'
@@ -88,6 +90,45 @@ class APIAccountTests(unittest.TestCase):
             'primary':[plus+'-gpt-test-large',self.large,paid+'-gpt-test-large']})
         self.native.enable(r['id'])
         return plus,paid
+
+    def test_route_preview_matches_hot_publication_without_touching_bound_chats(self):
+        plus, _ = self.subscription_priority_fixture()
+        original = self.native.active
+        def post(action, data, expected=200):
+            status, raw = self.request(data, path='/api/routes/'+action, headers={'X-Qpool-Request':'1'})
+            self.assertEqual(expected, status, raw)
+            return json.loads(raw)
+
+        def select(session):
+            binding, _ = self.native.select(self.body(), {'session_id': session})
+            return binding['channel']['account_id']
+
+        with sqlite3.connect(self.native.db_path) as db:
+            for aid, delay in [(plus, 120), (self.aid, 15)]:
+                reset = ledger.iso(ledger.now_utc() + timedelta(minutes=delay))
+                db.execute('UPDATE quota_entries SET resets_at=? WHERE pool_id=?', (reset, aid+'-subscription'))
+        self.assertEqual(plus, select('before'))
+        revision = self.native.status()['active_revision']
+        route = dict(original, account_strategy='earliest_reset', expected_revision=revision)
+        with patch.object(self.native, 'refresh') as refresh, patch.object(self.native.decision_engine, 'run') as run:
+            preview = post('preview', {'route': route, 'task': '翻译 hello'})
+            self.assertEqual('regular', preview['group'])
+            self.assertEqual('primary', post('preview', {'route': route, 'task': '实现并发算法'})['group'])
+            self.assertEqual(self.aid, next(o['account_id'] for o in preview['options'] if o['state']=='selected'))
+            self.assertNotIn('synthetic', json.dumps(preview))
+            refresh.assert_not_called()
+            run.assert_not_called()
+        self.assertEqual(original, self.native.active)
+        self.assertEqual(plus, select('after-preview'))
+        post('save', dict(route, require_inactive=True), 400)
+        post('apply', dict(route, account_strategy='unsupported'), 400)
+        post('apply', route)
+        post('apply', dict(route, account_strategy='ordered'), 400)
+        self.assertEqual(self.aid, select('after-apply'))
+        self.native.bindings.clear()
+        followup = self.body('实现并发算法')
+        binding, _ = self.native.select(followup, {'session_id':'before'})
+        self.assertEqual(plus, binding['channel']['account_id'])
 
     def test_plus_then_pro_then_api_for_new_tasks_and_both_groups(self):
         plus,paid=self.subscription_priority_fixture()

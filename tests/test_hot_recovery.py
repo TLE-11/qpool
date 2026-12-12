@@ -124,8 +124,10 @@ class RecoveryProtocolTest(unittest.TestCase):
             client = Client()
             try:
                 self.assertEqual('openai', client.call('thread/start', {'ephemeral': True})['modelProvider'])
-                with self.assertRaisesRegex(AssertionError, 'modelProviderMismatch'):
-                    client.call('thread/resume', {'threadId': threads[0][0]})
+                # Newer engines retain the old provider when the request omits it.
+                with self.assertRaisesRegex(AssertionError, "modelProviderMismatch|Cannot change this thread's "
+                                            "model provider from `qpool-desktop` to `openai` on resume"):
+                    client.call('thread/resume', {'threadId': threads[0][0], 'modelProvider': 'openai'})
             finally:client.close()
             with patch.dict(os.environ, CODEX_HOME=str(home/'wrong-home')):
                 client = Client(report['resume_command'])

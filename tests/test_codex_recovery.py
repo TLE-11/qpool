@@ -12,10 +12,27 @@ import sqlite3
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from qp.codex_recovery import recover
+from qp.codex_recovery import _provider_mismatch, recover
 from qp.collectors.base import CollectorError
 
 BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
+
+
+class ProviderErrorTests(unittest.TestCase):
+    def test_only_matching_provider_changes_enable_compatibility_recovery(self):
+        params = {'modelProvider': 'openai'}
+        legacy = {'data': {'type': 'modelProviderMismatch'}}
+        current = {'code': -32600, 'message': "failed to load configuration: Cannot change this thread's "
+                   "model provider from `qpool-desktop` to `openai` on resume."}
+        for error in (legacy, current):
+            self.assertTrue(_provider_mismatch(error, 'thread/resume', params, 'qpool-desktop'))
+            self.assertFalse(_provider_mismatch(error, 'thread/list', params, 'qpool-desktop'))
+            self.assertFalse(_provider_mismatch(error, 'thread/resume', {}, 'qpool-desktop'))
+            self.assertFalse(_provider_mismatch(error, 'thread/resume', params, 'openai'))
+        self.assertFalse(_provider_mismatch(current, 'thread/resume', params, 'other-provider'))
+        for error in (dict(current, code=-32603), dict(current, data={'type': 'other'}),
+                      dict(current, message='failed to load configuration: invalid config')):
+            self.assertFalse(_provider_mismatch(error, 'thread/resume', params, 'qpool-desktop'))
 
 
 class Client:

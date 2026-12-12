@@ -88,22 +88,29 @@ cost savings.
 
 ## How routing works
 
-For each new user turn, qpool sends the current task and visible text context to
-the configured decision model. In model-based routing, the regular group is
+In model-based routing, qpool sends the current task and visible text context to
+the configured decision model on each new user turn. The regular group is
 selected when the simple-task probability meets your threshold; otherwise the
 primary group is selected. Invalid, timed-out, or unavailable decisions fall
 back to the primary group, still subject to account and quota checks.
 
-Within the selected group, qpool checks candidates in the configured order. For
-example, a new session can prefer Plus, then Pro, then an explicitly enabled
-OpenAI API account. Unknown subscription quota is not treated as exhausted and
-does not trigger paid API use.
+In the route editor, drag selected models or use the arrows to set priority.
+By default, a new chat tries subscriptions in their configured order. Optionally,
+prefer the usable subscription whose quota resets soonest. Paid API fallback
+requires explicit permission on both the account and the route. Unknown
+subscription quota blocks this fallback.
 
-The selected account stays bound to the session. A new user turn can choose a
-different model on that account; tool continuations and compaction reuse the
-current turn's binding. If the account can no longer serve the route, start a
-new session. Failed requests and interrupted streams are not replayed on
-another account.
+Preview a new chat with local quota snapshots before saving. The preview makes
+no model calls. Applying edits to the active route preserves the current turn,
+including tool calls and compaction. Retry after any active request finishes.
+New rules apply to the next turn, keeping the chat's bound account.
+
+In **会话与用量 → 管理聊天**, a connected desktop chat can follow the global
+mode or use native or qpool routing independently. You can also explicitly
+schedule a change to another subscription on the route that supports the same
+model. The next new qpool turn sends the chat context to that account. You can
+cancel before it takes effect. Login and approval identity stay unchanged.
+Failed requests and interrupted streams are never replayed on another account.
 
 qpool reuses the task-degree policy from HiRoute's `smart_saving` path. It does
 not implement HiRoute's full routing and evaluation system, including

@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import desktop, desktop_switch
+from . import desktop, desktop_switch, chat_routing
 from .collectors.base import CollectorError
 from .native import atomic, digest
 
@@ -28,7 +28,7 @@ def validate_plan_route(native, grant, route, *, pinned=False):
 
 
 def previous_execution(native, sid, subject, model):
-    """Snapshot before selection can replace the persisted execution binding."""
+    """Retain the last started execution for pre-turn compaction."""
     with native.receipts() as db:
         pin = db.execute('SELECT * FROM desktop_turns WHERE session=?', (sid,)).fetchone()
         if pin and pin['subject'] != subject:
@@ -109,7 +109,8 @@ def prepare(native, data, headers):
         if not isinstance(items, list) or not items:
             raise CollectorError('控制代理缺少本轮输入')
         token = secrets.token_urlsafe(32)
-        mode = state['switch_mode']
+        with native.receipts() as db:
+            mode = chat_routing.effective_mode(db, sid, state)
         route, grant = copy.deepcopy(native.active), native.grant
         previous = previous_execution(native, sid, subject, data.get('currentModel') or selected)
         binding = None
@@ -119,7 +120,7 @@ def prepare(native, data, headers):
             login = desktop_switch.identity(native, headers)
             old = desktop_switch.legacy_account(native, sid, login)
             binding, _ = native.select({'model': 'qpool-auto', 'input': items},
-                                       {'session_id': thread}, legacy_account=old, protocol_turn=token)
+                                       {'session_id': thread}, legacy_account=old, protocol_turn=token, preselect=True)
             target = binding['channel']['model']
         else:
             target = model
@@ -143,32 +144,101 @@ def prepare(native, data, headers):
         return {'token': token, 'model': target, 'effort': effort, 'mode': mode}
 
 
-def resolve(native, body, headers, session, subject, compact=False):
-    metadata = body.get('client_metadata') or {}
-    if not isinstance(metadata, dict):
-        raise CollectorError('Codex 轮次元数据格式无效')
-    encoded = metadata.get('x-codex-turn-metadata') or headers.get('x-codex-turn-metadata')
-    detail = json.loads(encoded) if encoded else {}
-    if not isinstance(detail, dict):
-        raise CollectorError('Codex 轮次元数据格式无效')
-    token = detail.get(METADATA_KEY)
-    if not token:
-        return None
-    if not isinstance(token, str):
-        raise CollectorError('控制代理轮次标识无效')
-    compact = compact or 'compaction' in detail
-    turn = metadata.get('turn_id') or detail.get('turn_id')
+def pending_callback(native, session, subject, turn, compact):
+    """Recover only a previously started turn, never an unsubmitted capability."""
     with native.receipts() as db:
-        db.execute('BEGIN IMMEDIATE')
+        row = db.execute("""SELECT m.previous_binding, d.turn, d.subject, d.model,
+                                   COALESCE(l.binding, s.binding) AS binding
+                            FROM legacy_migrations m JOIN desktop_turns d USING(session)
+                            LEFT JOIN legacy_bindings l USING(session)
+                            LEFT JOIN session_bindings s USING(session)
+                            WHERE m.session=? AND m.state='pending'""", (session,)).fetchone()
+    if not row:
+        return None
+    # A plan prepared before scheduling can have started afterwards. Check
+    # the actual execution first, falling back to the old token-only format.
+    previous = json.loads(row['binding'] or '{}')
+    token = previous.get('control_token')
+    if token:
+        original = previous['turn']
+    else:
+        previous = json.loads(row['previous_binding'])
+        token, original = previous['turn'], previous.get('control_turn')
+    if not original or (turn != original and not (compact and row['turn'] == original)):
+        return None
+    if row['turn'] != original or row['subject'] != digest(subject):
+        raise CollectorError('无法核对原聊天或轮次，未切换账号')
+    return token, original, row['model'], previous['channel']['account_id']
+
+
+def start_plan(db, session, subject, token, plan):
+    db.execute('UPDATE control_plans SET detail=? WHERE token=?', (json.dumps(plan), token))
+    db.execute('INSERT OR REPLACE INTO desktop_turns VALUES (?,?,?,?,?)',
+               (session, plan['turn'], plan['mode'], plan['model'], digest(subject)))
+
+
+def resolve(native, body, headers, session, subject, compact=False):
+    metadata, detail, turn, compact = desktop_switch.turn_metadata(session, body, headers, compact)
+    token = detail.get(METADATA_KEY)
+    callback = None
+    if METADATA_KEY not in detail:
+        callback = pending_callback(native, session, subject, turn, compact)
+        if not callback:
+            return None
+        token = callback[0]
+    if not isinstance(token, str) or not token:
+        raise CollectorError('控制代理轮次标识无效')
+    # desktop-switch serializes HTTP turns. Exclude preparation and the
+    # console as well, but release the lock before streaming the answer.
+    with native.turn_lock(('control-prepare', session)), native.receipts() as db:
         row = db.execute('SELECT * FROM control_plans WHERE token=?', (token,)).fetchone()
         if not row or row['session'] != session or row['subject'] != digest(subject):
             raise CollectorError('控制代理计划与聊天或登录不匹配')
         plan = json.loads(row['detail'])
         execution = plan
-        if compact and body.get('model', plan['model']) != plan['model']:
+        start = None
+        first_binding = False
+        binding = plan.get('binding') or {}
+        move = binding.get('move_created')
+        if callback:
+            _, original, model, account = callback
+            if (plan['turn'] != original or plan['mode'] != 'qpool' or plan['model'] != model
+                    or body.get('model', model) != model or move is not None
+                    or binding.get('channel', {}).get('account_id') != account):
+                raise CollectorError('无法核对本轮控制计划，未切换账号')
+        if not plan['turn'] and binding:
+            account = binding['channel']['account_id']
+            saved = db.execute("""SELECT binding FROM session_bindings WHERE session=?
+                                  UNION ALL SELECT binding FROM legacy_bindings WHERE session=?""",
+                               (session, session)).fetchone()
+            source = json.loads(saved['binding']) if saved and saved['binding'] else None
+            if move is not None:
+                migration = db.execute("""SELECT previous_binding FROM legacy_migrations WHERE session=?
+                                          AND state='pending' AND target=? AND created=?""",
+                                       (session, account, move)).fetchone()
+                if not migration or not source:
+                    raise CollectorError('迁移计划已撤销或变更，未切换账号')
+                original = json.loads(migration['previous_binding'])['channel']['account_id']
+                if source['channel']['account_id'] != original or source['channel']['model'] != plan['model']:
+                    raise CollectorError('切换前的执行账号或模型已变化，请重新提问')
+            else:
+                first_binding = source is None
+                if first_binding and db.execute("""SELECT 1 FROM requests WHERE session=?
+                                                   AND COALESCE(entry_mode,'qpool')!='native' LIMIT 1""",
+                                                (session,)).fetchone():
+                    raise CollectorError('已有执行记录但缺少会话绑定，未重新选择账号')
+                if source and source['channel']['account_id'] != account:
+                    raise CollectorError('聊天的执行账号已切换，请重新提问')
+        if compact and (move is not None or body.get('model', plan['model']) != plan['model']):
             previous = plan.get('previous')
-            if previous and body.get('model') == previous['model']:
+            if previous and body.get('model', previous['model']) == previous['model']:
                 execution = previous
+            elif move is not None:
+                # A second compaction can already use the smaller qpool model.
+                # Keep its source subscription until the first generation.
+                if body.get('model') != plan['model']:
+                    raise CollectorError('切换账号前无法确认压缩模型，保留原绑定')
+                execution = dict(plan, binding=source)
         pinned = bool(execution.get('turn'))
         if execution['mode'] == 'qpool':
             validate_plan_route(native, execution['grant'], execution['route'], pinned=pinned)
@@ -177,15 +247,27 @@ def resolve(native, body, headers, session, subject, compact=False):
         if not compact:
             if not turn or (plan['turn'] and plan['turn'] != turn):
                 raise CollectorError('控制代理计划不能跨用户轮次复用')
-            plan['turn'] = turn
-            db.execute('UPDATE control_plans SET detail=? WHERE token=?', (json.dumps(plan), token))
-            db.execute('INSERT OR REPLACE INTO desktop_turns VALUES (?,?,?,?,?)',
-                       (session, plan['turn'], plan['mode'], plan['model'], digest(subject)))
+            if move is not None:
+                desktop_switch.require_new_question(body)
+                if turn == source['turn']:
+                    raise CollectorError('原轮次不能触发订阅切换')
+                # A queued plan can outlive quota or the entry grant. Keep
+                # network checks outside the database write transaction.
+                native.validate_migration_target(binding['channel'])
+                validate_plan_route(native, plan['grant'], plan['route'])
+            if not plan['turn']:
+                plan['turn'] = turn
+                if binding:
+                    binding.update(turn=turn, control_token=token)
+                    start = (token, plan)
+                else:
+                    start_plan(db, session, subject, token, plan)
     # The capability belongs to the local control bridge, not the model provider.
-    if encoded and metadata.get('x-codex-turn-metadata'):
+    if metadata.get('x-codex-turn-metadata'):
         detail.pop(METADATA_KEY, None)
         body['client_metadata'] = dict(metadata, **{'x-codex-turn-metadata': json.dumps(detail)})
-    return dict(execution, route_pinned=pinned)
+    return dict(execution, route_pinned=pinned, start=start,
+                bind_first_compact=compact and first_binding and execution is plan)
 
 
 def queue_claim(native, data, headers):

@@ -199,6 +199,7 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
         unknown = True
         reasons.append("no applicable limit windows")
     remaining_values, coverage_known = [], True
+    next_reset = None
     for window in limits:
         key = (window["scope"], window["key"])
         row = rows.get(key)
@@ -222,6 +223,10 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
             unknown = True
             reasons.append(f"{window['key']}: unverified legacy row")
             continue
+        if row["resets_at"]:
+            reset = ledger.parse_dt(row["resets_at"])
+            if reset > now and (next_reset is None or reset < next_reset):
+                next_reset = reset
         value, percent = row["remaining"], row["used_percent"]
         if ((value is not None and value <= 0) or (percent is not None and percent >= 100)):
             blocked = True
@@ -242,6 +247,7 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
     else:
         est = 0.0
     return {"state": state, "why": "; ".join(reasons) or "all applicable limits available",
+            "next_reset": ledger.iso(next_reset) if next_reset else None,
             "remaining": min(remaining_values) if remaining_values and coverage_known else None,
             "coverage": "metered" if pool["kind"] == "payg" and not limits else
                         "known" if coverage_known and remaining_values else "unknown",

@@ -1,0 +1,103 @@
+"""Native channel selection shared by live routing and read-only previews."""
+import sqlite3
+from types import SimpleNamespace
+
+from . import ledger, pools
+from .collectors.base import CollectorError
+
+
+def _quota(db, pool, model, refresh, refreshed):
+    aid = pool['account_id']
+    verdict = pools.evaluate(db, pool, model)
+    if verdict['state'] == 'unknown' and refresh is not None and aid not in refreshed:
+        refreshed.add(aid)
+        try:
+            refresh(aid)
+        except CollectorError:
+            return 'unknown', '刷新失败，订阅额度待确认', None
+        verdict = pools.evaluate(db, pool, model)
+    if verdict['state'] == 'ready':
+        return 'available', '订阅额度可用', verdict.get('next_reset')
+    if verdict['state'] == 'unknown':
+        return 'unknown', '订阅额度缺失或已过期，请同步额度', None
+    reasons = verdict.get('why', '').split('; ')
+    for key, name in [('five_hour', '5 小时'), ('seven_day', '每周')]:
+        if key + ': depleted' in reasons:
+            return 'blocked', name + '额度已耗尽', None
+    return 'blocked', '订阅额度已耗尽或失效', None
+
+
+def primary_accounts(config, route):
+    """Accounts that can serve a future primary turn without changing the binding."""
+    ids = set(route['primary'])
+    return {c['account_id'] for c in config['channels']
+            if c['id'] in ids and c.get('type') == 'native' and c.get('available', True)}
+
+
+def choose(config, db, route, group, *, bound_account=None, manual_model=None, refresh=None):
+    """Return (channel, error, public options). Without refresh, only read quota snapshots."""
+    if isinstance(db, sqlite3.Connection):
+        db = SimpleNamespace(conn=db)
+    by_id = {c['id']: c for c in config['channels']}
+    ids = route['primary'] if group == 'primary' else route['regular'] + route['primary']
+    if manual_model is not None:
+        ids = [c['id'] for c in config['channels']
+               if c['account_id'] == bound_account and c['model'] == manual_model]
+    eligible_accounts = primary_accounts(config, route)
+    accounts = {}
+    for cid in ids:
+        if cid in by_id:
+            channel = by_id[cid]
+            accounts.setdefault(channel['account_id'], []).append(channel)
+
+    dynamic = bound_account is None and route.get('account_strategy') == 'earliest_reset'
+    refreshed, ranked = set(), []
+    unknown = False
+    for aid, channels in accounts.items():
+        account = config['accounts'][aid]
+        paid = account['agent'] == 'openai_api'
+        rows = []
+        for channel in channels:
+            pool = config['pools'][channel['pool_id']]
+            state, reset = 'blocked', None
+            if bound_account is not None and aid != bound_account:
+                reason = '会话已绑定其他账号'
+            elif channel.get('type') != 'native' or not channel.get('available', True):
+                reason = '该模型无法通过原生入口使用'
+            elif manual_model is None and aid not in eligible_accounts:
+                reason = '该账号没有可用的主力组模型'
+            elif paid:
+                if route.get('allow_api') is True and account.get('paid_enabled') is True:
+                    state, reason = 'available', '已允许 API 计费，余额由上游确认'
+                else:
+                    reason = '方案或账号未允许 API 计费'
+            elif pool['kind'] != 'subscription':
+                reason = '此渠道不支持订阅额度'
+            else:
+                state, reason, reset = _quota(db, pool, channel['model'], refresh, refreshed)
+                if state == 'unknown':
+                    unknown = True
+            rows.append((channel, dict(account_id=aid, model=channel['model'], state=state,
+                                       reason=reason, resets_at=reset)))
+        # Rank accounts by the model they would actually run. A primary fallback
+        # must not outrank the account's own regular model just because it resets sooner.
+        reset = next((o['resets_at'] for _, o in rows if o['state'] == 'available'), None)
+        priority = ledger.parse_dt(reset).timestamp() if dynamic and reset else float('inf')
+        ranked.append((paid, priority, rows))
+
+    selected, options = None, []
+    error = '没有符合路由的可用账号，请同步额度、模型或检查 API 计费许可'
+    for paid, _, rows in sorted(ranked, key=lambda item: item[:2]):
+        for channel, option in rows:
+            if option['state'] == 'available':
+                if paid and unknown:
+                    error = '订阅额度尚未确认，暂不转入付费 API；请稍后重试额度同步'
+                    option.update(state='blocked', reason=error)
+                elif selected is None:
+                    selected = channel
+                    option['state'] = 'selected'
+                    if not paid and bound_account is None:
+                        option['reason'] = ('按最早重置时间选择' if dynamic and option['resets_at']
+                                            else '按方案顺序选择')
+            options.append(option)
+    return selected, '' if selected else error, options

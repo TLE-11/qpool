@@ -14,7 +14,7 @@ import uuid
 
 import zstandard
 
-from . import desktop
+from . import desktop, chat_routing
 from .collectors.base import CollectorError
 
 PREFIX = '/switch/v1'
@@ -145,12 +145,8 @@ def legacy_account(native, session, subject):
     return saved['account']
 
 
-def select_mode(native, session, body, subject, compact=False, headers=None):
-    """Keep tools, retries and compaction on the original mode, including after restart."""
-    items = body.get('input', [])
-    if not isinstance(items, list):
-        raise CollectorError('需要 Codex 消息列表')
-    users = [item for item in items if isinstance(item, dict) and item.get('role') == 'user']
+def turn_metadata(session, body, headers, compact):
+    """Use the same chat checks and canonical turn ID with or without a control plan."""
     metadata = body.get('client_metadata') or {}
     if not isinstance(metadata, dict):
         raise CollectorError('Codex 轮次元数据格式无效')
@@ -171,6 +167,27 @@ def select_mode(native, session, body, subject, compact=False, headers=None):
         turn = str(uuid.UUID(turn)) if turn else None
     except (ValueError, TypeError, AttributeError):
         raise CollectorError('Codex 轮次标识无效') from None
+    return metadata, detail, turn, compact
+
+
+def require_new_question(body):
+    """Historical user messages in a late tool callback are not a new question."""
+    items = body.get('input')
+    if not isinstance(items, list):
+        raise CollectorError('需要 Codex 消息列表')
+    tail = next((i for i in reversed(items) if isinstance(i, dict)
+                 and i.get('role') not in ('developer', 'system')), {})
+    if tail.get('role') != 'user' or tail.get('type') not in (None, 'message'):
+        raise CollectorError('无法确认新的用户提问，未切换账号')
+
+
+def select_mode(native, session, body, subject, compact=False, headers=None):
+    """Keep tools, retries and compaction on the original mode, including after restart."""
+    items = body.get('input', [])
+    if not isinstance(items, list):
+        raise CollectorError('需要 Codex 消息列表')
+    users = [item for item in items if isinstance(item, dict) and item.get('role') == 'user']
+    _, _, turn, compact = turn_metadata(session, body, headers, compact)
     subject = hashlib.sha256(subject.encode()).hexdigest()
     with native.receipts() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -189,9 +206,15 @@ def select_mode(native, session, body, subject, compact=False, headers=None):
         state = desktop.read_state(native.root)
         if not state or not state.get('hot_switch'):
             raise CollectorError('桌面入口已断开')
-        mode = state['switch_mode']
+        mode = chat_routing.effective_mode(db, session, state)
         if mode == 'qpool' and (not native.grant or not native.active):
             raise CollectorError('qpool 路由已停用；可以切到原生模式继续')
+        if db.execute("SELECT 1 FROM legacy_migrations WHERE session=? AND state='pending'", (session,)).fetchone():
+            require_new_question(body)
+            if mode == 'qpool':
+                # Pin a migration together with gateway admission. A rejected
+                # attempt must not evict the previous turn's callback identity.
+                return mode, model, turn, compact
         db.execute('INSERT OR REPLACE INTO desktop_turns VALUES (?,?,?,?,?)',
                    (session, turn, mode, model, subject))
         return mode, model, turn, compact
@@ -232,9 +255,7 @@ def handle(handler, path):
                 from . import gateway
                 return gateway.handle(handler, path.replace(PREFIX, '/v1', 1),
                     switch_body=dict(body, model='qpool-auto'), switch_model=model,
-                    switch_binding=plan['binding'], switch_grant=plan['grant'], switch_route=plan['route'],
-                    switch_route_pinned=plan['route_pinned'],
-                    switch_legacy_account=old_account)
+                    switch_plan=plan, switch_legacy_account=old_account)
             # Approval calls are owned by the native login and must never enter
             # automatic model/account selection or overwrite the user's turn pin.
             if body.get('model') == 'codex-auto-review':
