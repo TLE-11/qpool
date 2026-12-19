@@ -273,6 +273,30 @@ class ConsoleTests(Fixture):
     def test_single_console_owner(self):
         with self.assertRaises(ledger.LedgerError):tasks.TaskManager(self.db_path)
 
+    def test_upgrade_keeps_old_receipts_unattributed_and_indexes_recent_history(self):
+        root = self.root / 'previous'
+        (root / 'native').mkdir(parents=True)
+        with sqlite3.connect(root / 'native' / 'sessions.db') as db:
+            db.execute('CREATE TABLE requests(id TEXT PRIMARY KEY, session TEXT, account TEXT, '
+                       'route TEXT, started REAL, status TEXT, error TEXT)')
+            db.execute("INSERT INTO requests VALUES ('old','chat','same label','plan',1,'completed',NULL)")
+        with patch.dict(os.environ, QPOOL_CONFIG=str(root / 'pools.json')):
+            native = web.Native(self.db_path, threading.Lock())
+            try:
+                with native.receipts() as db:
+                    db.execute("INSERT INTO legacy_migrations VALUES ('chat','a','b','route','{}',1,'selected',2)")
+                    for table, column in [('requests', 'started'), ('decisions', 'created')]:
+                        query = f'SELECT * FROM {table} ORDER BY {column} DESC LIMIT 100'
+                        plan = [r['detail'] for r in db.execute('EXPLAIN QUERY PLAN ' + query)]
+                        self.assertTrue(any('USING INDEX' in line for line in plan), plan)
+                old = native.status()['sessions'][0]
+                self.assertEqual('same label', old['account'])
+                self.assertIsNone(old['account_id'])
+                self.assertIsNone(old['account_policy'])
+                self.assertIsNone(old.get('migration'))
+            finally:
+                native.close()
+
     def test_invalid_payload_does_not_produce_server_error(self):
         for payload in ({'task':'x','cwd':[]},{'task':'x','amount':True},{'task':'x','timeout':'bad'}, {'task':'x','min_tier':1.5}):
             self.assertEqual(400,self.request('/api/preview',payload)[0])

@@ -1,4 +1,5 @@
 """Actual loopback Responses/HiRoute transports; synthetic model scores only."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import threading
@@ -68,6 +69,7 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(2,len(state['questions']['q0']['criteria']))
         logs=self.native.status();judge=logs['decisions'][0];request=logs['sessions'][0]
         self.assertEqual('model',judge['source']);self.assertFalse(judge['fallback'])
+        self.assertEqual(self.aid,judge['account_id'])
         self.assertEqual(101,judge['input_tokens']);self.assertEqual(19,request['input_tokens'])
         self.assertEqual(judge['id'],request['decision_id'])
         self.assertNotIn('固定字符串替换',json.dumps(logs,ensure_ascii=False))
@@ -135,6 +137,36 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual('regular',result['group']);self.assertEqual([],self.requests)
         self.assertEqual(old,self.native.grant)
         self.assertEqual('test',self.native.status()['decisions'][0]['scope'])
+
+    def test_judge_and_answer_share_the_last_global_slot_in_sequence(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowJudge(self.upstream.RequestHandlerClass):
+            def end_headers(self):
+                super().end_headers()
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(3)
+
+        self.upstream.RequestHandlerClass = SlowJudge
+        slots = self.native.slots
+        with slots, slots, slots, ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(self.request, self.body())
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(1, len(self.judge_calls))
+                self.assertFalse(slots.acquire(blocking=False))
+            finally:
+                release.set()
+            self.assertEqual(200, pending.result()[0])
+            self.assertEqual(1, len(self.requests))
+            self.assertTrue(slots.acquire(blocking=False))
+            try:
+                busy = self.native.test_decision({'decision': self.decision, 'task': '翻译 hello'})
+                self.assertEqual('busy', busy['failure'])
+                self.assertEqual(1, len(self.judge_calls))
+            finally:
+                slots.release()
 
     def test_concurrent_same_turn_calls_judge_once(self):
         self.judge_delay=.1

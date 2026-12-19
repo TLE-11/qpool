@@ -148,6 +148,38 @@ class APIAccountTests(unittest.TestCase):
             with self.assertRaisesRegex(CollectorError,'订阅额度尚未确认'):
                 self.native.select(self.body(),{'session_id':'unknown-quota'})
 
+    def test_quota_reset_during_later_poll_blocks_initial_spend_without_pinning(self):
+        from qp.collectors.base import QuotaReading
+        plus, _ = self.subscription_priority_fixture()
+        self.use_real_api_adapter()
+        now = ledger.now_utc() + timedelta(seconds=1)
+        with sqlite3.connect(self.native.db_path) as db:
+            db.execute('UPDATE quota_entries SET used_percent=100,resets_at=? WHERE pool_id=?',
+                       (ledger.iso(now + timedelta(seconds=2)), plus + '-subscription'))
+            db.execute('UPDATE quota_pools SET last_batch_at=NULL WHERE account_id=?', (self.aid,))
+
+        def poll(creds):
+            nonlocal now
+            self.assertEqual('test-subject', creds['account_id'])
+            now += timedelta(seconds=3)
+            return [QuotaReading('codex', 'seven_day', 'weekly', used_percent=100)]
+
+        with patch('qp.ledger.now_utc', side_effect=lambda: now):
+            self.readings.side_effect = poll
+            status, raw = self.request(self.body())
+            self.assertEqual(502, status, raw)
+            self.assertIn('订阅', json.loads(raw)['error']['message'])
+            self.assertEqual([], self.requests)
+            with self.native.receipts() as db:
+                self.assertEqual(0, db.execute('SELECT count(*) FROM session_bindings').fetchone()[0])
+            # A fresh snapshot must be able to select Plus on the very same chat.
+            self.readings.side_effect = None
+            self.assertEqual(200, self.request(self.body())[0])
+            self.assertEqual('Bearer private-adapter-key', self.requests[0][2]['Authorization'])
+            with self.native.receipts() as db:
+                saved = db.execute('SELECT binding FROM session_bindings').fetchone()
+                self.assertEqual(plus, json.loads(saved[0])['channel']['account_id'])
+
     def test_plus_primary_precedes_pro_regular_when_plus_regular_unavailable(self):
         plus, _ = self.subscription_priority_fixture()
         def verdict(db, pool, model):

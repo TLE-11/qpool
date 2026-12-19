@@ -35,7 +35,9 @@ function renderAccounts(){
     label=blocked.every(c=>c.why?.includes(': depleted'))?'额度已耗尽':'额度不可用';
   else if(blocked.length)label='部分不可用，其余额度待同步';
   const card=el('div',null,'account-card');
-  add(card,add(el('div',null,'account-top'),el('span',paid?'API':'⌘','app-icon'),add(el('div'),el('h3',a.label),el('p',paid?'OpenAI 官方 API · 按量计费':'Codex 订阅 · '+a.id)),badge(label,!paid&&ready?'good':'warn')));
+  const note=accountNote(a.id);
+  const title=add(el('div'),el('h3',note||a.label),el('p',[note&&a.label,paid?'OpenAI 官方 API · 按量计费':'Codex 订阅',a.id].filter(Boolean).join(' · ')));
+  add(card,add(el('div',null,'account-top'),el('span',paid?'API':'⌘','app-icon'),title,badge(label,!paid&&ready?'good':'warn')));
   if(paid)card.append(el('p','API Key 已保存在本机。目录验证不代表余额充足；实际费用以 OpenAI Platform 账单为准。','hint'));
   const grid=el('div',null,'quota-windows');
   windows.filter(w=>w.role==='limit').forEach(w=>{const remaining=w.used_percent===null?null:Math.max(0,100-w.used_percent);const block=el('div',null,'quota-window');const label=({five_hour:'5 小时额度',seven_day:'每周额度'})[w.window_key]||w.window_key;
@@ -43,15 +45,40 @@ function renderAccounts(){
   card.append(el('p',cs.length+' 个模型可用于原 Codex · 目录不等同于实际调用权限','hint'));const tags=el('div',null,'model-tags');cs.forEach(c=>tags.append(el('span',c.model,'model-tag')));card.append(tags);
   const inventory=a.model_inventory;
   if(inventory){card.append(el('p','目录同步 '+date(inventory.synced_at),'hint'));if(inventory.excluded.length){const details=el('details');details.append(el('summary','查看 '+inventory.excluded.length+' 个暂不可选模型及原因'));inventory.excluded.forEach(m=>details.append(el('p',m.model+' · '+m.reason,'hint')));card.append(details);}}
-  card.append(btn('同步此账号模型',async b=>{const r=await busy(b,()=>api('/api/models/sync',{account_id:a.id}));notice(r.errors.length?r.errors.map(e=>e.error).join('；'):'模型目录已更新',!!r.errors.length);await refresh();},'secondary'));target.append(card);
+  card.append(btn('同步此账号模型',async b=>{const r=await busy(b,()=>api('/api/models/sync',{account_id:a.id}));notice(r.errors.length?r.errors.map(e=>e.error).join('；'):'模型目录已更新',!!r.errors.length);await refresh();},'secondary'),
+    btn(note?'修改备注':'添加备注',()=>openNote(a)));target.append(card);
  });
 }
 function renderRoutes(){const target=$('route-list');target.replaceChildren();if(!state.native.routes.length){target.append(empty('创建第一条路由','选择已接入账号的模型，保存后即可在 Codex 入口启用。',btn('新建路由',()=>openRoute(),'primary')));return;}state.native.routes.forEach(r=>{const card=el('article',null,'route-card');add(card,add(el('div',null,'route-card-head'),el('h2',r.name),badge(state.native.active?.id===r.id?'使用中':'已保存',state.native.active?.id===r.id?'good':'')),el('p',modeLabel(r.mode)+' · '+(r.account_strategy==='earliest_reset'?'优先使用更早重置的订阅':'按组内顺序选择订阅')));if(r.decision)card.append(el('p','决策：'+(r.decision.provider==='account'?channelLabel(r.decision.channel_id):'HiRoute 服务')+' · 最长 '+r.decision.timeout_seconds+' 秒','hint'));for(const [key,label] of [['regular','常规组'],['primary','主力组']]){if(key==='regular'&&r.mode==='fixed')continue;card.append(add(el('div',null,'route-group'),el('span',label),el('strong',r[key].map(channelLabel).join('；'))));}card.append(add(el('div',null,'route-actions'),btn('编辑方案',()=>openRoute(r),'secondary'),btn('用于 Codex →',()=>{show('agents');$('agent-route').value=r.id;},'quiet')));target.append(card);});}
 function renderAgent(){const n=state.native,select=$('agent-route'),previous=select.value;select.replaceChildren();if(!n.routes.length){const o=el('option','请先创建路由方案');o.value='';select.append(o);}n.routes.forEach(r=>{const o=el('option',r.name+' · '+modeLabel(r.mode));o.value=r.id;select.append(o);});select.value=n.routes.some(r=>r.id===previous)?previous:n.active?.id||n.routes[0]?.id||'';$('enable-agent').disabled=!n.routes.length||!n.codex_installed;$('launch-agent').disabled=!n.active;$('copy-entry').disabled=!n.active;$('disable-agent').disabled=!n.active;$('agent-status').textContent=n.active?'已启用 · '+n.active.name:'未启用';$('agent-status').className='badge '+(n.active?'good':'');$('entry-command').textContent=n.entry_command||'启用路由后自动生成入口';$('dependency-status').textContent='Codex CLI '+(n.codex_installed?'已找到':'未安装')+' · 本地适配器 '+(n.adapter_installed?'已找到':'未安装');if(!$('agent-cwd').value)$('agent-cwd').value=state.cwd;const d=n.desktop||{};$('connect-desktop').disabled=!n.active||(d.connected&&!d.needs_upgrade);$('connect-desktop').textContent='接入常驻入口';$('install-control').disabled=!d.connected||!d.hot_switch;$('desktop-native').disabled=!d.connected||!d.hot_switch||d.switch_mode==='native';$('desktop-qpool').disabled=!d.connected||!d.hot_switch||!n.active||d.switch_mode==='qpool';$('restore-desktop').disabled=!d.can_restore;$('desktop-status').textContent=d.connected?(d.hot_switch?'默认模式：'+(d.switch_mode==='native'?'原生直通':'qpool 路由'):'旧版桌面入口'):'未接入';$('desktop-status').className='badge '+(d.connected?'good':'');$('desktop-detail').textContent=d.error||('配置：'+(d.config_path||'')+(d.backup_path?' · 备份：'+d.backup_path:''))+(d.legacy_resume_command?' · 旧聊天使用当前原生登录账号继续：'+d.legacy_resume_command:'');}
+function accountNote(id){
+  const notes=state.native.account_notes||{};
+  return Object.hasOwn(notes,id)?notes[id]:'';
+}
+function openNote(account){
+  $('note-form').dataset.account=account.id;
+  $('note-account').textContent=account.label+' · '+account.id;
+  $('account-note').value=accountNote(account.id);
+  $('note-error').textContent='';
+  $('note-dialog').showModal();
+}
+$('note-form').onsubmit=e=>{
+  e.preventDefault();
+  const account_id=e.currentTarget.dataset.account,note=$('account-note').value;
+  return submitDialog('note',$('save-note'),async()=>{
+    const saved=await api('/api/accounts/note',{account_id,note});
+    return saved.note?'已保存账号备注。':'已清除账号备注。';
+  });
+};
 function accountLabel(id){
-  const account=state.accounts.find(a=>a.id===id);
-  if(!account?.label)return id;
-  return state.accounts.some(a=>a.id!==id&&a.label===account.label)?account.label+' · '+id:account.label;
+  const label=state.accounts.find(a=>a.id===id)?.label||id;
+  const duplicate=label!==id&&state.accounts.some(a=>a.id!==id&&a.label===label);
+  return [accountNote(id),label,duplicate&&id].filter(Boolean).join(' · ');
+}
+function receiptAccount(row){
+  const id=row.account_id;
+  if(!id)return row.account||(row.provider==='hiroute'?'外部决策服务':'账号未记录');
+  return [accountNote(id),row.account!==id&&row.account,id].filter(Boolean).join(' · ');
 }
 
 function renderSessions(target,rows){
@@ -74,7 +101,7 @@ function renderSessions(target,rows){
       button.setAttribute('aria-label','管理聊天 '+r.session);
       session.append(button);
     }
-    add(tr,session,add(el('td'),el('div',r.actual_model||r.model),el('small',r.account),r.account_policy?el('small',r.account_policy):null,!r.actual_model?el('small','所选模型 · 上游未回报模型名'):null),
+    add(tr,session,add(el('td'),el('div',r.actual_model||r.model),el('small',receiptAccount(r),'receipt-account'),el('small',r.account_policy||'旧记录未保存账号标识和选路策略'),!r.actual_model?el('small','所选模型 · 上游未回报模型名'):null),
       add(el('td'),el('div',r.route),el('small',r.decision)));
     const status={running:'请求中',completed:'已完成',failed:'失败',interrupted:'结果未确认'}[r.status]||r.status;
     tr.append(add(el('td'),badge(status,r.status==='completed'?'good':r.status==='running'?'':'bad'),r.error?el('div',r.error,'error-detail'):el('small',r.duration?r.duration.toFixed(1)+' 秒':'—')));
@@ -338,7 +365,7 @@ function updateDecisionProvider(){const active=document.querySelector('[name="ro
 function fillDecision(route){const d=route?.decision||(route?.mode==='decider'?{provider:'hiroute',...state.settings.routing}:{});$('decision-provider').value=d.provider||'account';$('decision-channel').replaceChildren();channels().forEach(c=>{const o=el('option',channelLabel(c.id));o.value=c.id;$('decision-channel').append(o);});$('decision-channel').value=d.channel_id||channels().find(c=>c.model.includes('luna'))?.id||channels()[0]?.id||'';$('decision-threshold').value=d.simple_threshold??.8;$('decision-policy').value=d.task_policy||'balanced';$('decision-timeout').value=d.timeout_seconds??20;$('decision-endpoint').value=d.endpoint||'';$('decision-auth-env').value=d.auth_env||'';$('decision-test-result').replaceChildren();}
 function decisionData(){const provider=$('decision-provider').value;return provider==='account'?{provider,channel_id:$('decision-channel').value,simple_threshold:Number($('decision-threshold').value),timeout_seconds:Number($('decision-timeout').value),...($('decision-policy').value==='balanced'?{}:{task_policy:$('decision-policy').value})}:{provider,endpoint:$('decision-endpoint').value.trim(),auth_env:$('decision-auth-env').value.trim(),timeout_seconds:Number($('decision-timeout').value)};}
 function decisionSummary(d){const node=el('div',null,'decision-result');node.append(badge(d.fallback?'保守回退':'真实判断完成',d.fallback?'warn':'good'),el('p',(d.group==='regular'?'常规组':'主力组')+' · '+d.reason));if(d.simple_probability!==null&&d.simple_probability!==undefined)node.append(el('p','简单概率 '+(d.simple_probability*100).toFixed(1)+'% · 门槛 '+(d.simple_threshold*100).toFixed(0)+'%'));node.append(el('p',(d.actual_model||d.model||'HiRoute 服务')+' · '+d.duration_ms+' ms · '+(d.input_tokens===null?'用量未知':d.input_tokens+' 输入 / '+d.output_tokens+' 输出 Token'),'hint'));return node;}
-function renderDecisions(){const target=$('decision-list');target.replaceChildren();const records=state.native.decisions||[];if(!records.length){target.append(empty('尚无模型判断','启用模型判断路由，或在路由编辑页测试决策模型。'));return;}const table=el('table'),head=el('tr');['时间 / 来源','决策模型','选组 / 简单概率','状态与耗时','判断用量'].forEach(t=>head.append(el('th',t)));table.append(add(el('thead'),head));const body=el('tbody');records.slice(0,30).forEach(d=>{const tr=el('tr');add(tr,add(el('td'),el('div',date(d.created)),el('small',d.scope==='test'?'页面测试':d.route)),add(el('td'),el('div',d.actual_model||d.model||'HiRoute 服务'),el('small',d.account||'外部决策服务')),add(el('td'),el('div',d.group==='regular'?'常规组':'主力组'),el('small',d.simple_probability===null?'概率未返回':(d.simple_probability*100).toFixed(1)+'% / 门槛 '+(d.simple_threshold*100).toFixed(0)+'%')),add(el('td'),badge(d.fallback?'保守回退':'模型判断',d.fallback?'warn':'good'),el('small',d.duration_ms+' ms'),el('small',d.reason)),add(el('td'),el('div',d.input_tokens===null?'未知':d.input_tokens+' 输入'),el('small',d.output_tokens===null?'':d.output_tokens+' 输出')));body.append(tr);});table.append(body);target.append(add(el('div',null,'table-wrap'),table));}
+function renderDecisions(){const target=$('decision-list');target.replaceChildren();const records=state.native.decisions||[];if(!records.length){target.append(empty('尚无模型判断','启用模型判断路由，或在路由编辑页测试决策模型。'));return;}const table=el('table'),head=el('tr');['时间 / 来源','决策模型','选组 / 简单概率','状态与耗时','判断用量'].forEach(t=>head.append(el('th',t)));table.append(add(el('thead'),head));const body=el('tbody');records.slice(0,30).forEach(d=>{const tr=el('tr');add(tr,add(el('td'),el('div',date(d.created)),el('small',d.scope==='test'?'页面测试':d.route)),add(el('td'),el('div',d.actual_model||d.model||'HiRoute 服务'),el('small',receiptAccount(d),'receipt-account')),add(el('td'),el('div',d.group==='regular'?'常规组':'主力组'),el('small',d.simple_probability===null?'概率未返回':(d.simple_probability*100).toFixed(1)+'% / 门槛 '+(d.simple_threshold*100).toFixed(0)+'%')),add(el('td'),badge(d.fallback?'保守回退':'模型判断',d.fallback?'warn':'good'),el('small',d.duration_ms+' ms'),el('small',d.reason)),add(el('td'),el('div',d.input_tokens===null?'未知':d.input_tokens+' 输入'),el('small',d.output_tokens===null?'':d.output_tokens+' 输出')));body.append(tr);});table.append(body);target.append(add(el('div',null,'table-wrap'),table));}
 const policyLabel=el('label','任务分工规则');policyLabel.htmlFor='decision-policy';
 const policySelect=el('select');policySelect.id='decision-policy';
 [['balanced','按通用任务难度'],['development_primary','开发／方案／Review 走 Astra，测试与失败分析走 6.1 Sol']].forEach(([value,label])=>{const option=el('option',label);option.value=value;policySelect.append(option);});

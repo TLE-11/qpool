@@ -6,7 +6,8 @@ owned by Codex, preventing two clients from rotating the same credential.
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from concurrent.futures import Future, TimeoutError as WaitTimeout
+from contextlib import closing, contextmanager
 import hashlib
 import fcntl
 import json
@@ -216,8 +217,14 @@ class Native:
         self.port = None
         self.logins = {}
         self.model_sync_lock = threading.Lock()
+        self.refresh_lock = threading.Lock()
+        self.refreshes = {}
         self.models_stop = threading.Event()
         self.models_thread = None
+        # Bound buffered requests separately from actual upstream execution.
+        self.admission = threading.BoundedSemaphore(12)
+        self.account_limits = {}
+        self.account_wait_seconds = 30
         self.slots = threading.BoundedSemaphore(4)
         self.selection_lock = threading.Lock()
         self.bindings = {}
@@ -229,10 +236,11 @@ class Native:
               (id TEXT PRIMARY KEY, session TEXT, route TEXT, account TEXT, model TEXT,
                decision TEXT, status TEXT, started REAL, duration REAL, input_tokens INTEGER,
                output_tokens INTEGER, error TEXT, actual_model TEXT)''')
-            if 'decision_id' not in {r['name'] for r in conn.execute('PRAGMA table_info(requests)')}:
-                conn.execute('ALTER TABLE requests ADD COLUMN decision_id TEXT')
-            if 'entry_mode' not in {r['name'] for r in conn.execute('PRAGMA table_info(requests)')}:
-                conn.execute('ALTER TABLE requests ADD COLUMN entry_mode TEXT')
+            columns = {r['name'] for r in conn.execute('PRAGMA table_info(requests)')}
+            for name in ('decision_id', 'entry_mode', 'account_id', 'account_policy'):
+                if name not in columns:
+                    conn.execute(f'ALTER TABLE requests ADD COLUMN {name} TEXT')
+            conn.execute('CREATE TABLE IF NOT EXISTS account_notes (account_id TEXT PRIMARY KEY, note TEXT NOT NULL)')
             conn.execute('''CREATE TABLE IF NOT EXISTS desktop_turns
                 (session TEXT PRIMARY KEY, turn TEXT NOT NULL, mode TEXT NOT NULL,
                  model TEXT NOT NULL, subject TEXT NOT NULL)''')
@@ -255,6 +263,8 @@ class Native:
             conn.execute('''CREATE TABLE IF NOT EXISTS decisions
                 (id TEXT PRIMARY KEY, created REAL, route TEXT, session TEXT, scope TEXT, detail TEXT)''')
             conn.execute('CREATE INDEX IF NOT EXISTS requests_session ON requests(session)')
+            conn.execute('CREATE INDEX IF NOT EXISTS requests_started ON requests(started DESC)')
+            conn.execute('CREATE INDEX IF NOT EXISTS decisions_created ON decisions(created DESC)')
             conn.execute('CREATE TABLE IF NOT EXISTS legacy_bindings (session TEXT PRIMARY KEY, account TEXT NOT NULL, route TEXT NOT NULL, binding TEXT)')
             conn.execute('CREATE TABLE IF NOT EXISTS session_bindings (session TEXT PRIMARY KEY, route TEXT NOT NULL, binding TEXT NOT NULL)')
             conn.execute('''CREATE TABLE IF NOT EXISTS legacy_migrations
@@ -731,26 +741,50 @@ class Native:
         (self.root / 'desktop-route.json').unlink(missing_ok=True)
         return {'disabled': True}
 
+    def set_account_note(self, data):
+        aid, note = data.get('account_id'), data.get('note')
+        if set(data) != {'account_id', 'note'} or not isinstance(aid, str) or not isinstance(note, str):
+            raise CollectorError('请选择账号并填写备注')
+        note = note.strip()
+        if len(note) > 60 or not note.isprintable() or re.search(r'(?<![a-zA-Z0-9])sk-', note):
+            raise CollectorError('请填写最多 60 字的单行备注，不要填写密钥')
+        if aid not in profiles.load()['accounts']:
+            raise CollectorError('账号不存在')
+        # Keep annotations independent of account discovery, relinking and catalog refreshes.
+        with self.receipts() as conn:
+            if note:
+                conn.execute('INSERT OR REPLACE INTO account_notes VALUES (?,?)', (aid, note))
+            else:
+                conn.execute('DELETE FROM account_notes WHERE account_id=?', (aid,))
+        return {'account_id': aid, 'note': note}
+
+    @staticmethod
+    def account_policy(conn, session, binding, *, approval, legacy, migrated):
+        """Capture the execution policy at dispatch. Later chat changes cannot rewrite it."""
+        if approval:
+            return '原生审批：保留登录账号，不参与 Plus 优先'
+        if migrated:
+            return '已按授权切换订阅，沿用原模型'
+        move = conn.execute('SELECT state,target FROM legacy_migrations WHERE session=?', (session,)).fetchone()
+        if move and move['state'] == 'pending':
+            return '本次执行时切换尚未生效，沿用原绑定'
+        if move and move['state'] == 'selected' and move['target'] == binding['channel']['account_id']:
+            return '沿用已切换的订阅账号'
+        if legacy and not binding.get('automatic_account'):
+            return '原生聊天：保留原账号，不参与 Plus 优先'
+        return binding.get('account_policy', '自动路由，沿用会话绑定账号')
+
     def status(self):
         active = self.active
         with self.receipts() as conn:
             rows = [dict(row) for row in conn.execute('SELECT * FROM requests ORDER BY started DESC LIMIT 100')]
-            legacy_sessions = {row['session']: json.loads(row['binding'] or '{}').get('automatic_account') is True
-                               for row in conn.execute('SELECT session,binding FROM legacy_bindings')}
+            notes = dict(conn.execute('SELECT account_id,note FROM account_notes'))
             migrations = {row['session']: dict(row) for row in conn.execute(
-                'SELECT session,source,target,state FROM legacy_migrations')}
+                "SELECT session,target,state FROM legacy_migrations WHERE state='pending'")}
             chats = chat_routing.chat_status(conn, active, migrations)
             judgments = [dict(json.loads(row['detail']), id=row['id'], created=row['created'],
                          route=row['route'], session=row['session'], scope=row['scope']) for row in
                          conn.execute('SELECT * FROM decisions ORDER BY created DESC LIMIT 100')]
-        for row in rows:
-            row['migration'] = migrations.get(row['session'])
-            row['account_policy'] = ('原生直通：使用当前 Codex 登录账号' if row['entry_mode'] == 'native'
-                                     else '原生审批：保留登录账号，不参与 Plus 优先' if row['route'] == 'Codex native approval'
-                                     else '已授权账号迁移；实际执行账号以本条回执为准' if row['migration']
-                                     else '自动路由：首次按方案策略选账号，后续保持该账号' if legacy_sessions.get(row['session'])
-                                     else '原生聊天：保留原账号，不参与 Plus 优先' if row['session'] in legacy_sessions
-                                     else '自动路由：首次按方案策略选账号，后续保持该账号')
         for ident, (process, since) in list(self.logins.items()):
             if process.poll() is None and time.monotonic() - since > 600:
                 process.terminate()
@@ -761,16 +795,40 @@ class Native:
                 'adapter_installed': bool(shutil.which('CLIProxyAPI') or shutil.which('cliproxyapi')),
                 'api_key_directory': str(self.root / 'api-keys'),
                 'desktop': desktop.status(self),
-                'sessions': rows, 'decisions': judgments, 'chats': chats}
+                'sessions': rows, 'decisions': judgments, 'chats': chats, 'account_notes': notes}
 
     def refresh(self, aid, *, deadline=None):
-        db = Database(self.db_path)
-        try:
-            result = pools.sync_accounts(db, apply=True, account_id=aid, deadline=deadline)
-            if result['errors']:
-                raise CollectorError("账号额度刷新失败，请在账号页重新同步或登录")
-        finally:
-            db.close()
+        # Share only the in-flight poll. Every caller still rechecks its own
+        # account, model, windows and freshness from SQLite after waking up.
+        account = profiles.load()['accounts'].get(aid)
+        if not account:
+            raise CollectorError('额度账号已移除')
+        key = (aid, account['agent'], account['source']['expected_subject'])
+        if deadline is not None and time.monotonic() >= deadline:
+            raise CollectorError('账号额度刷新超时')
+        with self.refresh_lock:
+            pending = self.refreshes.get(key)
+            owner = pending is None
+            if owner:
+                self.refreshes[key] = pending = Future()
+        if owner:
+            success = False
+            try:
+                with closing(Database(self.db_path)) as db:
+                    result = pools.sync_accounts(db, apply=True, account_id=aid, deadline=deadline)
+                success = not result['errors']
+            finally:
+                with self.refresh_lock:
+                    self.refreshes.pop(key)
+                    pending.set_result(success)
+        else:
+            timeout = None if deadline is None else max(0, deadline - time.monotonic())
+            try:
+                success = pending.result(timeout=timeout)
+            except WaitTimeout as exc:
+                raise CollectorError('等待账号额度刷新超时') from exc
+        if not success:
+            raise CollectorError("账号额度刷新失败，请在账号页重新同步或登录")
 
     def record_decision(self, result, route, session, scope='route'):
         ident = secrets.token_hex(12)
@@ -923,10 +981,12 @@ class Native:
             raise CollectorError('目标订阅未提供原模型或不在当前方案中，未切换账号')
         return channel
 
-    def validate_migration_target(self, channel):
+    def validate_migration_target(self, channel, *, check_adapter=True):
         account = profiles.load()['accounts'][channel['account_id']]
         profiles.credentials(account, codex)
         self.validate_binding(channel)
+        if not check_adapter:
+            return  # The gateway checks the adapter under its bounded account lock.
         adapter = self.adapter(account)
         if channel['model'] not in adapter.models:
             raise CollectorError('目标适配器尚未提供原模型，保留原账号绑定')
@@ -1067,7 +1127,7 @@ class Native:
                     raise CollectorError('首次迁移需保持原模型，请勿同时更换模型')
                 config = profiles.load()
                 channel = self.migration_channel(config, route, migration['target'], binding['channel']['model'])
-                self.validate_migration_target(channel)
+                self.validate_migration_target(channel, check_adapter=not defer_migration)
                 moved = dict(binding, turn=turn, user_count=len(users), channel=channel,
                              decision='已授权原地迁移：保留历史与原模型，执行账号切至目标订阅', decision_id=None)
                 moved.pop('control_token', None)
@@ -1119,11 +1179,12 @@ class Native:
             else:
                 group, why = self.local_group(text)
             config = profiles.load()
+            bound = binding['channel']['account_id'] if binding else execution_account
             db = Database(self.db_path)
             try:
                 selected, error, _ = candidates.choose(
                     config, db, route, group,
-                    bound_account=binding['channel']['account_id'] if binding else execution_account,
+                    bound_account=bound, live=True,
                     manual_model=requested if manual else None, refresh=self.refresh)
             finally:
                 db.close()
@@ -1133,8 +1194,17 @@ class Native:
                        'decision_id': judgment['id'] if judgment else None}
             if automatic_account:
                 binding['automatic_account'] = True
-            if not preselect:
-                self.store_binding(key, route, sid, binding, legacy_account)
+            if bound is None and config['accounts'][selected['account_id']]['agent'] == 'openai_api':
+                # A provisional API choice cannot pin the chat before dispatch.
+                binding['paid_group'] = group
+                binding['account_policy'] = '自动路由，方案允许计费且未选中可用订阅'
+            else:
+                if bound is None:
+                    binding['account_policy'] = ('自动路由，优先选择更早重置的订阅'
+                                                 if route.get('account_strategy') == 'earliest_reset'
+                                                 else '自动路由，按方案顺序选择可用订阅')
+                if not preselect:
+                    self.store_binding(key, route, sid, binding, legacy_account)
             return binding, sid
 
     @staticmethod

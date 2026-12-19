@@ -1,4 +1,6 @@
 """Native account/route/Responses integration with isolated synthetic credentials."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -549,21 +551,98 @@ class NativeTests(unittest.TestCase):
         body['input'].append({'type':'function_call_output','call_id':'x','output':'done'})
         self.assertEqual(502,self.request(body)[0]);self.assertEqual(1,len(self.requests))
 
-    def test_queued_request_rechecks_quota_after_adapter_lock(self):
-        real_lock=threading.RLock();waiting=threading.Event()
+    def observe_adapter_lock(self):
+        real_lock = threading.RLock()
+        arrivals = threading.Semaphore(0)
+
         class ObservedLock:
-            def acquire(self):
-                waiting.set();return real_lock.acquire()
-            def release(self):real_lock.release()
-        self.adapter_mock.return_value.lock=ObservedLock()
-        real_lock.acquire();result=[]
-        worker=threading.Thread(target=lambda:result.append(self.request(self.body())))
-        worker.start();self.assertTrue(waiting.wait(2))
+            def acquire(self, *args, **kwargs):
+                arrivals.release()
+                return real_lock.acquire(*args, **kwargs)
+
+            def release(self):
+                real_lock.release()
+
+        self.adapter_mock.return_value.lock = ObservedLock()
+        return real_lock, arrivals
+
+    def test_waiting_chats_do_not_block_another_account(self):
+        home = self.native.root / 'logins' / 'other'
+        home.mkdir(parents=True)
+        (home / 'auth.json').write_text(json.dumps({'tokens': {
+            'account_id': 'other-subject', 'access_token': 'synthetic-other'}}))
+        source = next(s for s in self.native.discover()['sources'] if s['location'] == str(home))
+        other = self.native.connect({'source_id': source['id']})['connected']
+        route = self.native.save_route({'name': 'both', 'mode': 'fixed',
+                                        'primary': [self.small, other + '-gpt-test-small']})
+        self.native.enable(route['id'])
+        (self.native.root / 'desktop.json').write_text(json.dumps({'legacy_enabled': True}))
+        _, arrivals = self.observe_adapter_lock()
+        first = self.adapter_mock.return_value
+        second = type(first)()
+        second.key = 'other-adapter-key'
+        adapters = {self.aid: first, other: second}
+        self.adapter_mock.side_effect = lambda account, **kw: adapters[account['id']]
+        streaming, finish = threading.Event(), threading.Event()
+
+        class SlowStream(self.upstream.RequestHandlerClass):
+            def end_headers(self):
+                super().end_headers()
+                if self.headers['Authorization'] == 'Bearer ' + first.key:
+                    streaming.set()
+                    finish.wait(timeout=6)
+
+        self.upstream.RequestHandlerClass = SlowStream
+
+        def send(session, token):
+            return self.request(dict(self.body(), model='gpt-test-small'), token=token,
+                                path='/legacy/v1/responses', headers={'session_id': session})[0]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            requests = [pool.submit(send, f'a-{i}', 'synthetic-access-secret') for i in range(4)]
+            try:
+                self.assertTrue(streaming.wait(2))
+                self.assertTrue(all(arrivals.acquire(timeout=2) for _ in requests))
+                self.assertEqual(1, len(self.requests))
+                self.assertEqual(429, send('a-overflow', 'synthetic-access-secret'))
+                self.assertEqual(200, send('b', 'synthetic-other'))
+                self.assertEqual(['Bearer ' + first.key, 'Bearer ' + second.key],
+                                 [headers['Authorization'] for _, _, headers in self.requests])
+            finally:
+                finish.set()
+            self.assertEqual([200] * 4, [r.result() for r in requests])
+        self.assertCountEqual(['Bearer ' + first.key] * 4 + ['Bearer ' + second.key],
+                              [headers['Authorization'] for _, _, headers in self.requests])
+
+    def test_account_wait_timeout_releases_capacity_and_allows_retry(self):
+        self.native.account_wait_seconds = .05
+        with self.adapter_mock.return_value.lock:
+            self.assertEqual(429, self.request(self.body())[0])
+        for gate, limit in ((self.native.slots, 4), (self.native.admission, 12)):
+            with ExitStack() as held:
+                for _ in range(limit):
+                    self.assertTrue(gate.acquire(timeout=1))
+                    held.callback(gate.release)
+                self.assertEqual(429, self.request(self.body())[0])
+        self.assertEqual([], self.requests)
+        self.assertEqual(200, self.request(self.body())[0])
+        self.assertEqual(1, len(self.requests))
+
+    def test_queued_request_rechecks_quota_after_adapter_lock(self):
         from qp.db import Database
-        db=Database(self.root/'ledger.db')
-        with db.conn:db.conn.execute('UPDATE quota_entries SET used_percent=100')
-        db.close();real_lock.release();worker.join(5)
-        self.assertEqual(502,result[0][0]);self.assertEqual([],self.requests)
+        real_lock, waiting = self.observe_adapter_lock()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with real_lock:
+                result = pool.submit(self.request, self.body())
+                self.assertTrue(waiting.acquire(timeout=2))
+                db = Database(self.root / 'ledger.db')
+                try:
+                    with db.conn:
+                        db.conn.execute('UPDATE quota_entries SET used_percent=100')
+                finally:
+                    db.close()
+            self.assertEqual(502, result.result()[0])
+        self.assertEqual([], self.requests)
 
     def test_custom_tool_output_without_binding_is_rejected(self):
         body=self.body();body['input'].append({'type':'custom_tool_call_output','call_id':'x','output':'done'})
