@@ -15,6 +15,7 @@ from qp import control
 from qp.control_proxy import Proxy, RpcError, decision_items
 from qp.collectors.base import CollectorError
 import test_desktop_switch as hot
+import test_api_accounts as accounts
 
 
 class ControlTests(unittest.TestCase):
@@ -35,6 +36,34 @@ class ControlTests(unittest.TestCase):
         body.update(model=plan['model'], reasoning={'effort': plan['effort']})
         body['client_metadata']['x-codex-turn-metadata'] = json.dumps({control.METADATA_KEY: plan['token']})
         return body
+
+    connect_api = accounts.APIAccountTests.connect_api
+
+    def test_first_paid_plan_rechecks_subscriptions_but_started_turn_stays_bound(self):
+        import sqlite3
+        accounts.APIAccountTests.subscription_priority_fixture(self)
+        accounts.APIAccountTests.use_real_api_adapter(self)
+        with sqlite3.connect(self.native.db_path) as db:
+            db.execute('UPDATE quota_entries SET used_percent=100')
+        plan = self.prepare()
+        body = self.controlled(plan)
+        with sqlite3.connect(self.native.db_path) as db:
+            db.execute('UPDATE quota_entries SET used_percent=10')
+        for path in ('/switch/v1/responses/compact', '/switch/v1/responses'):
+            self.assertEqual(502, self.request(body, path=path)[0])
+        self.assertEqual([], self.requests)
+        with self.native.receipts() as db:
+            self.assertEqual(0, db.execute('SELECT count(*) FROM session_bindings').fetchone()[0])
+            detail = db.execute('SELECT detail FROM control_plans WHERE token=?', (plan['token'],)).fetchone()
+            self.assertIsNone(json.loads(detail[0])['turn'])
+        with sqlite3.connect(self.native.db_path) as db:
+            db.execute('UPDATE quota_entries SET used_percent=100')
+        self.assertEqual(200, self.request(body)[0])
+        with sqlite3.connect(self.native.db_path) as db:
+            db.execute('UPDATE quota_entries SET used_percent=10')
+        body['input'].append({'type': 'function_call_output', 'call_id': 'tool', 'output': 'ok'})
+        self.assertEqual(200, self.request(body)[0])
+        self.assertEqual(['Bearer ' + accounts.KEY] * 2, [r[2]['Authorization'] for r in self.requests])
 
     def test_native_pool_native_uses_effective_model_not_advertised_source_window(self):
         path = self.home / 'models_cache.json'

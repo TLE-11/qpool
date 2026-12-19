@@ -79,7 +79,9 @@ class ChatRoutingTests(unittest.TestCase):
     def test_pending_move_skips_tools_and_native_turn_then_survives_quota_exhaustion(self):
         body, move, _ = self.subscriptions()
         plus = move['source_account_id']
+        original = self.native.status()['sessions'][0]
         self.post('migrate', **move)
+        self.assertEqual(original, self.native.status()['sessions'][0])
         self.native.bindings.clear()
         body['input'].append({'type': 'function_call_output', 'call_id': '1', 'output': 'old tool'})
         self.send(body, plus)
@@ -101,6 +103,43 @@ class ChatRoutingTests(unittest.TestCase):
         self.send(self.new_turn(next_turn, '实现另一个算法'), self.aid)
         self.assertEqual('gpt-test-large', self.requests[-1][1]['model'])
         self.assertEqual(self.aid, self.chat()['account_id'])
+        latest, moved, direct, tool, first = self.native.status()['sessions']
+        self.assertEqual(original, first)
+        self.assertEqual(first['account'], moved['account'])  # The two masked names collide.
+        self.assertEqual([plus, plus, self.aid, self.aid],
+                         [r['account_id'] for r in (first, tool, moved, latest)])
+        self.assertEqual(self.aid, direct['account_id'])
+        self.assertIn('原生直通', direct['account_policy'])
+        self.assertIn('自动路由', first['account_policy'])
+        self.assertIn('尚未生效', tool['account_policy'])
+        self.assertIn('切换', moved['account_policy'])
+        self.assertIn('切换', latest['account_policy'])
+
+    def test_local_account_note_survives_model_refresh_without_changing_routing(self):
+        def note(value, account_id=self.aid, code=200):
+            status, raw = self.request({'account_id': account_id, 'note': value},
+                                       path='/api/accounts/note', headers={'X-Qpool-Request': '1'})
+            self.assertEqual(code, status, raw)
+
+        original = self.native.status()['active_revision']
+        adapter = self.adapter_mock.return_value
+        def refresh():
+            # The model sync has read the account, but has not saved the new catalog yet.
+            note('  主力  ')
+            return adapter.models
+        with patch.object(adapter, 'refresh_models', create=True, side_effect=refresh):
+            self.assertEqual([], self.native.sync_models(self.aid)['errors'])
+        for invalid in (None, 'x' * 61, 'sk-synthetic-test'):
+            note(invalid, code=400)
+        note('test', 'missing', code=400)
+        info = self.console.snapshot()['native']
+        self.assertEqual({self.aid: '主力'}, info['account_notes'])
+        self.assertEqual(original, info['active_revision'])
+        self.assertNotIn('主力', (self.root / 'pools.json').read_text())
+        note('task-work')
+        self.assertEqual('task-work', self.native.status()['account_notes'][self.aid])
+        note('')
+        self.assertEqual({}, self.native.status()['account_notes'])
 
     def test_control_only_moves_on_execution_and_stale_plans_cannot_move_it_back(self):
         _, move, _ = self.subscriptions(controlled=True)
@@ -303,8 +342,15 @@ class ChatRoutingTests(unittest.TestCase):
         with patch('qp.native.pools.evaluate', return_value={'state': 'blocked'}):
             self.assertEqual(502, self.request(deferred)[0])
         self.assertEqual(move['source_account_id'], self.chat()['account_id'])
-        with patch.object(self.native, 'validate_migration_target', side_effect=lambda _: self.native.disable()):
+        validate = self.native.validate_migration_target
+
+        def revoke_after_check(channel, **kwargs):
+            validate(channel, **kwargs)
+            self.native.disable()
+
+        with patch.object(self.native, 'validate_migration_target', side_effect=revoke_after_check):
             self.assertEqual(502, self.request(deferred)[0])
+        self.assertIsNone(self.native.grant)
         self.assertEqual(1, len(self.requests))
         self.assertEqual(move['source_account_id'], self.chat()['account_id'])
         self.assertEqual(self.aid, self.chat()['pending'])

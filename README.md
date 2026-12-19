@@ -78,9 +78,11 @@ includes live verification results and the current queued-followup limitation.
 
 ## See routing results
 
-Each request records the selected account and model, execution status, and
-Token usage. Decision calls have their own records, including the chosen group,
-probability, threshold, latency, and usage, linked to the execution they informed.
+Use local notes in **Accounts and models** to distinguish similar account names.
+New request records include the local account ID, routing policy at dispatch,
+model, execution status, and token usage. Each decision has a separate record
+with the chosen group, probability, threshold, latency, and usage. Its ID links
+it to the corresponding execution requests.
 
 Decision-model usage is separate from execution usage. The console does not
 estimate charges or treat a completed request as proof of routing accuracy or
@@ -98,7 +100,9 @@ In the route editor, drag selected models or use the arrows to set priority.
 By default, a new chat tries subscriptions in their configured order. Optionally,
 prefer the usable subscription whose quota resets soonest. Paid API fallback
 requires explicit permission on both the account and the route. Unknown
-subscription quota blocks this fallback.
+subscription quota blocks this fallback. Before the first paid request, qpool
+rechecks the subscription snapshots. If a subscription is available or its quota
+needs confirmation, the request stops without binding the chat to the API.
 
 Preview a new chat with local quota snapshots before saving. The preview makes
 no model calls. Applying edits to the active route preserves the current turn,

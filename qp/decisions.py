@@ -1,6 +1,7 @@
 """HiRoute policy + bounded Responses transport; never route the judge recursively."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import http.client
 import json
 import math
@@ -192,7 +193,8 @@ class Engine:
                 config = profiles.load()
                 channel = next(c for c in config['channels'] if c['id'] == settings['channel_id']
                                and c.get('type') == 'native' and c.get('available', True))
-                base.update(model=channel['model'], account=config['accounts'][channel['account_id']].get('label', channel['account_id']))
+                aid = channel['account_id']
+                base.update(model=channel['model'], account_id=aid, account=config['accounts'][aid].get('label', aid))
             except (CollectorError, StopIteration, KeyError):
                 return dict(base, duration_ms=round((time.monotonic() - started) * 1000),
                             history_partial=incoming['history_partial'], failure='unavailable',
@@ -239,9 +241,8 @@ class Engine:
             adapter.refresh_models(deadline=deadline)
         if not adapter.lock.acquire(timeout=max(0, deadline - time.monotonic())):
             raise TimeoutError()
-        conn = None
-        timer = None
-        try:
+        with ExitStack() as resources:
+            resources.callback(adapter.lock.release)
             if time.monotonic() >= deadline:
                 raise TimeoutError()
             adapter.ensure(deadline=deadline)
@@ -263,7 +264,13 @@ class Engine:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError()
+            # A judge is a model request too. Hold the global slot only for
+            # transport, until this worker closes it even if the caller times out.
+            if not self.native.slots.acquire(blocking=False):
+                return dict(base, failure='busy', reason='模型请求并发已满，保守使用主力组')
+            resources.callback(self.native.slots.release)
             conn = openai_account.connection(adapter, remaining)
+            resources.callback(conn.close)
             conn.connect()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -278,6 +285,7 @@ class Engine:
             timer = threading.Timer(remaining, cancel)
             timer.daemon = True
             timer.start()
+            resources.callback(timer.cancel)
             conn.request('POST', '/v1/responses', body=json.dumps(body).encode(), headers={
                 'Authorization': 'Bearer ' + adapter.key, 'Content-Type': 'application/json', 'Accept-Encoding': 'identity'})
             response = conn.getresponse()
@@ -300,9 +308,3 @@ class Engine:
                         reason=(('任务分工：测试／验证／失败分析或常规文字' if group == 'regular' else '任务分工：开发／方案／代码 Review')
                                 if settings.get('task_policy') == 'development_primary'
                                 else 'HiRoute 策略：简单概率达到门槛' if group == 'regular' else 'HiRoute 策略：简单概率低于门槛'))
-        finally:
-            if timer:
-                timer.cancel()
-            if conn:
-                conn.close()
-            adapter.lock.release()

@@ -1,15 +1,52 @@
 """Streaming Responses bridge for the native Codex entry (loopback + bearer)."""
+from contextlib import ExitStack, contextmanager
 import hmac
-import http.client
 import json
 import secrets
 import sqlite3
+import threading
 import time
 import io
 import zstandard
 
-from . import profiles, openai_account, desktop
+from . import candidates, profiles, openai_account, desktop
 from .collectors.base import CollectorError
+
+
+class AccountBusy(Exception):
+    pass
+
+
+@contextmanager
+def ready_adapter(native, account, model):
+    # A slow stream may have three other chats waiting. None of those
+    # waiters owns a global execution slot, or can occupy the entire backlog.
+    with native.selection_lock:
+        aid = account['id']
+        if aid not in native.account_limits:
+            native.account_limits[aid] = threading.BoundedSemaphore(4)
+        limit = native.account_limits[aid]
+    if not limit.acquire(blocking=False):
+        raise AccountBusy('此账号排队已满，请稍后重试')
+    try:
+        adapter = native.adapter(account, initialize=False)
+        deadline = time.monotonic() + native.account_wait_seconds
+        for attempt in range(2):
+            if not adapter.lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise AccountBusy('等待账号空闲超时，请稍后重试')
+            try:
+                adapter.ensure()
+                if model in adapter.models:
+                    yield adapter
+                    return
+            finally:
+                adapter.lock.release()
+            if attempt or not hasattr(adapter, 'refresh_models'):
+                raise CollectorError('所选模型已不在账号适配器目录中，请调整路由')
+            # Catalog refresh may use the network. Do not hold the account lock.
+            adapter.refresh_models(deadline=deadline)
+    finally:
+        limit.release()
 
 
 def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=None, switch_compact=False,
@@ -34,11 +71,17 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
     if path not in ('/v1/responses', '/v1/responses/compact'):
         handler.respond(404, {'error': {'message': '仅支持 Codex Responses 请求'}})
         return
+    # Reject already saturated traffic before any billable model decision.
+    # Reacquire for execution only once the chosen account is ready.
     if not native.slots.acquire(blocking=False):
         handler.respond(429, {'error': {'message': 'qpool 当前已有 4 个请求运行，请稍后重试'}})
         return
-    adapter_lock = None
-    request_guard = None
+    native.slots.release()
+    if not native.admission.acquire(blocking=False):
+        handler.respond(429, {'error': {'message': 'qpool 请求排队已满，请稍后重试'}})
+        return
+    resources = ExitStack()
+    resources.callback(native.admission.release)
     upstream = None
     receipt = None
     started = time.time()
@@ -75,8 +118,7 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             if not isinstance(raw_session, str) or not 0 < len(raw_session) <= 512:
                 raise CollectorError('请求缺少 Codex 会话标识')
             from .native import digest
-            request_guard = native.turn_lock(('request', digest(raw_session)[:16]))
-            request_guard.__enter__()
+            resources.enter_context(native.turn_lock(('request', digest(raw_session)[:16])))
         approval_account = desktop.legacy_account(native, handler.headers) if approval else None
         # Compaction may omit model and reuse an already validated session binding.
         if not approval and not legacy and body.get('model') != 'qpool-auto' and not (path.endswith('/compact') and 'model' not in body):
@@ -102,12 +144,10 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
         account = profiles.load()['accounts'].get(channel['account_id'])
         if not account:
             raise CollectorError('路由绑定的账号已移除，请新建会话')
-        adapter = native.adapter(account)
-        if channel['model'] not in adapter.models and hasattr(adapter, 'refresh_models'):
-            adapter.refresh_models()
-        adapter_lock = adapter.lock
-        adapter_lock.acquire()
-        adapter.ensure()
+        adapter = resources.enter_context(ready_adapter(native, account, channel['model']))
+        if not native.slots.acquire(blocking=False):
+            raise AccountBusy('qpool 当前已有 4 个请求运行，请稍后重试')
+        resources.callback(native.slots.release)
         if not native.grant or native.grant != grant or not ((desktop.legacy_account(native, handler.headers) == legacy_account) if legacy else (
                 (switch_identity and identity(native, handler.headers) == switch_identity) or
                 hmac.compare_digest(authorization.encode(), ('Bearer ' + native.grant).encode()) or
@@ -119,14 +159,16 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             native.approval_binding(body, handler.headers, approval_account)
         else:
             native.validate_binding(channel)
-        if channel['model'] not in adapter.models:
-            raise CollectorError('所选模型已不在账号适配器目录中，请调整路由')
         body['model'] = channel['model']
         # All local checks (including quota after waiting for the adapter)
         # precede the durable dispatch boundary. Never undo an upstream attempt.
         move = binding.pop('move_created', None)
         start = switch_plan and switch_plan['start']
-        publish = move is not None or start is not None or bool(switch_plan and switch_plan['bind_first_compact'])
+        paid_group = binding.pop('paid_group', None)
+        # A first compaction can already have pinned the preselected API.
+        first_paid = account['agent'] == 'openai_api' and (
+            switch_plan['first_binding'] if switch_plan else paid_group is not None)
+        publish = first_paid or move is not None or start is not None or bool(switch_plan and switch_plan['bind_first_compact'])
         if publish:
             route = native.active
             if not route or native.grant != grant:
@@ -134,21 +176,33 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             if move is not None:
                 native.migration_channel(profiles.load(), route, channel['account_id'], channel['model'])
             key = (grant, route['id'], session)
-        receipt = secrets.token_hex(12)
+        request_id = secrets.token_hex(12)
         with native.receipts() as conn:
+            if first_paid:
+                # Wait for the receipt writer before taking the final quota snapshot.
+                # A declined fallback must leave both the plan and chat unbound.
+                conn.execute('BEGIN IMMEDIATE')
+                candidates.check_paid_fallback(profiles.load(), native.db_path, route, paid_group, channel)
+                if native.grant != grant or native.active != route:
+                    raise CollectorError('入口已停用或更新，未转入付费 API')
             if move is not None:
                 native.commit_migration(conn, session, binding, move)
                 if switch_turn:
                     conn.execute('INSERT OR REPLACE INTO desktop_turns VALUES (?,?,?,?,?)',
                                  (session, switch_turn, 'qpool', switch_model, digest(switch_identity)))
             elif publish:
-                native.write_binding(conn, switch_plan['route'], session, binding, switch_legacy_account)
+                native.write_binding(conn, switch_plan['route'] if switch_plan else route,
+                                     session, binding, switch_legacy_account or legacy_account)
             if start:
                 control.start_plan(conn, session, switch_identity, *start)
+            policy = native.account_policy(conn, session, binding, approval=approval,
+                                           legacy=bool(legacy_account or switch_legacy_account), migrated=move is not None)
             conn.execute('''INSERT INTO requests
-                (id,session,route,account,model,decision,status,started,decision_id)
-                VALUES (?,?,?,?,?,?,?,?,?)''', (receipt, session, binding['route'], account.get('label', account['id']),
-                channel['model'], binding['decision'], 'running', started, binding.get('decision_id')))
+                (id,session,route,account,model,decision,status,started,decision_id,account_id,account_policy)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)''', (request_id, session, binding['route'], account.get('label', account['id']),
+                channel['model'], binding['decision'], 'running', started, binding.get('decision_id'),
+                channel['account_id'], policy))
+        receipt = request_id
         if publish:
             native.bindings.pop(key, None)
         # Never forward the client's native OAuth credentials or arbitrary headers.
@@ -209,6 +263,8 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             error = None if outcome == 'completed' else '上游未返回完成状态'
             handler.respond(200, raw, 'application/json')
             committed = True
+    except AccountBusy as exc:
+        handler.respond(429, {'error': {'message': str(exc)}})
     except (BrokenPipeError, ConnectionResetError):
         outcome, error = 'interrupted', '客户端连接中断；未自动重放'
     except Exception as exc:
@@ -230,8 +286,4 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             native.audit_error = '请求记录写入失败，入口已停用；请检查磁盘与权限后重启服务'
             native.disable()
         finally:
-            if adapter_lock:
-                adapter_lock.release()
-            if request_guard:
-                request_guard.__exit__(None, None, None)
-            native.slots.release()
+            resources.close()

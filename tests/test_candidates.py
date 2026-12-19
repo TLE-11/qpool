@@ -1,19 +1,26 @@
 """Native preview and dispatch exercise the same synthetic quota snapshots."""
 import json
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as WaitTimeout
 from datetime import timedelta
 from pathlib import Path
+import tempfile
+import threading
+import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from qp import ledger, pools, profiles
+from qp import candidates, ledger, pools, profiles
 from qp.candidates import choose
 from qp.collectors.base import CollectorError, QuotaReading
 from qp.db import Database
+from qp.native import Native
 
 
 class CandidateTests(unittest.TestCase):
     def setUp(self):
-        self.db = Database(Path(':memory:'))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Database(Path(tmp.name) / 'quota.db')
         self.addCleanup(self.db.close)
         self.now = ledger.now_utc() - timedelta(seconds=5)
         accounts, channels = [], []
@@ -29,7 +36,8 @@ class CandidateTests(unittest.TestCase):
             for model in ('small', 'large'):
                 channels.append({'id': aid + model, 'type': 'native', 'model': model,
                                  'account_id': aid, 'pool_id': aid})
-        self.config = profiles.load({'accounts': accounts, 'channels': channels})
+        self.raw = {'accounts': accounts, 'channels': channels}
+        self.config = profiles.load(self.raw)
         pools.register(self.db, self.config)
         self.route = {'primary': ['apilarge', 'pluslarge', 'prolarge'],
                       'regular': ['apismall', 'plussmall', 'prosmall'],
@@ -64,6 +72,75 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual('prosmall', choose(self.config, self.db, self.route, 'regular')[0]['id'])
         self.snapshot('plus', week=30, offset=1)
         self.assertEqual('plussmall', choose(self.config, self.db, self.route, 'regular')[0]['id'])
+
+    def test_ordered_live_stops_at_first_subscription_but_preview_and_reset_order_scan_all(self):
+        self.snapshot('plus', five=60)
+        ordered = dict(self.route, account_strategy='ordered')
+        refresh = Mock(side_effect=lambda aid: self.snapshot(aid, five=10, offset=1))
+        selected, _, _ = choose(self.config, self.db, ordered, 'regular', refresh=refresh, live=True)
+        self.assertEqual('plussmall', selected['id'])
+        refresh.assert_not_called()
+        _, _, rows = choose(self.config, self.db, ordered, 'regular')
+        self.assertEqual(6, len(rows))
+        self.assertEqual('unknown', next(r['state'] for r in rows if r['account_id'] == 'pro'))
+        selected, _, _ = choose(self.config, self.db, self.route, 'regular', refresh=refresh, live=True)
+        refresh.assert_called_once_with('pro')
+        self.assertEqual('prosmall', selected['id'])
+
+    def test_paid_fallback_rechecks_expiry_recovery_and_model_without_polling(self):
+        self.snapshot('plus', five=1, exhausted='five_hour')
+        self.snapshot('pro', week=60, exhausted='seven_day')
+        channel, _, _ = choose(self.config, self.db, self.route, 'regular')
+        self.assertEqual('apismall', channel['id'])
+        args = (self.config, self.db.path, self.route, 'regular')
+        with patch.object(pools, 'sync_accounts') as poll:
+            candidates.check_paid_fallback(*args, channel)
+            with self.assertRaises(CollectorError):
+                candidates.check_paid_fallback(*args, dict(channel, model='large'))
+            with patch.object(ledger, 'now_utc', return_value=self.now + timedelta(seconds=61)) as clock:
+                with self.assertRaisesRegex(CollectorError, '订阅额度尚未确认'):
+                    candidates.check_paid_fallback(*args, channel)
+                clock.assert_called_once()
+            self.snapshot('plus', five=15, offset=1)
+            with self.assertRaises(CollectorError):
+                candidates.check_paid_fallback(*args, channel)
+            poll.assert_not_called()
+
+    def test_concurrent_refresh_shares_result_per_account_and_honors_waiter_deadline(self):
+        config_path = self.db.path.parent / 'pools.json'
+        config_path.write_text(json.dumps(self.raw))
+        with patch.object(profiles, 'config_path', return_value=config_path):
+            native = Native(self.db.path, threading.Lock())
+            self.addCleanup(native.close)
+            for fails in (False, True):
+                entered, release = threading.Event(), threading.Event()
+
+                def collect(db, *, apply, account_id, deadline):
+                    if account_id == 'plus':
+                        entered.set()
+                        self.assertTrue(release.wait(3))
+                    return {'errors': ['failed'] if fails and account_id == 'plus' else []}
+
+                with self.subTest(fails=fails), patch.object(pools, 'sync_accounts', side_effect=collect) as poll, \
+                        ThreadPoolExecutor(max_workers=2) as workers:
+                    first = workers.submit(native.refresh, 'plus')
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        second = workers.submit(native.refresh, 'plus')
+                        with self.assertRaises(WaitTimeout):
+                            second.result(timeout=.05)
+                        native.refresh('pro')
+                        with self.assertRaises(CollectorError):
+                            native.refresh('plus', deadline=time.monotonic() + .02)
+                    finally:
+                        release.set()
+                    for future in (first, second):
+                        if fails:
+                            with self.assertRaises(CollectorError):
+                                future.result(timeout=2)
+                        else:
+                            future.result(timeout=2)
+                    self.assertEqual(['plus', 'pro'], [c.kwargs['account_id'] for c in poll.call_args_list])
 
     def test_bound_account_and_manual_model_take_precedence_over_reset(self):
         self.snapshot('plus', five=60)

@@ -232,6 +232,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = app.native.discover()
             elif path == "/api/accounts/connect":
                 result = app.native.connect(data)
+            elif path == "/api/accounts/note":
+                result = app.native.set_account_note(data)
             elif path == "/api/accounts/login":
                 result = app.native.start_login()
             elif path == "/api/accounts/api-connect":

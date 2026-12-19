@@ -14,7 +14,7 @@ import uuid
 
 import zstandard
 
-from . import desktop, chat_routing
+from . import desktop, chat_routing, profiles
 from .collectors.base import CollectorError
 
 PREFIX = '/switch/v1'
@@ -132,7 +132,6 @@ def read_body(handler):
 
 def legacy_account(native, session, subject):
     """Reuse old OpenAI bindings only for the authenticated original identity."""
-    from . import profiles
     from .collectors import codex
     with native.receipts() as db:
         saved = db.execute('SELECT account FROM legacy_bindings WHERE session=?', (session,)).fetchone()
@@ -312,12 +311,20 @@ def forward_native(handler, path, body, session, subject):
     try:
         if identity(native, handler.headers) != subject:
             raise CollectorError('请求账号发生变化')
+        # Native passthrough may be used without a pool or with a custom account ID.
+        # Never attach another account's note or expose the login subject.
+        try:
+            account_id = next((a['id'] for a in profiles.load()['accounts'].values()
+                               if a['agent'] == 'codex' and a['source']['expected_subject'] == subject), None)
+        except CollectorError:
+            account_id = None
         with native.receipts() as db:
             db.execute('''INSERT INTO requests
-                (id,session,route,account,model,decision,status,started,entry_mode)
-                VALUES (?,?,?,?,?,?,?,?,?)''',
+                (id,session,route,account,model,decision,status,started,entry_mode,account_id,account_policy)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
                 (receipt, session, 'Codex 原生直通', 'Codex 当前登录', body['model'],
-                 '原生账号和模型；本地仅转发', 'running', started, 'native'))
+                 '原生账号和模型；本地仅转发', 'running', started, 'native',
+                 account_id, '原生直通：使用当前 Codex 登录账号'))
         headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream',
                    'Accept-Encoding': 'identity', 'ChatGPT-Account-Id': subject,
                    'Authorization': handler.headers['Authorization']}

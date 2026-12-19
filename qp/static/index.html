@@ -11,6 +11,20 @@
 <dialog id="account-dialog"><div class="dialog-heading"><div><h2>接入 Codex 账号</h2><p>发现已有登录，或在官方登录页接入另一个账号。</p></div><button class="close" data-close="account-dialog" aria-label="关闭">×</button></div><div class="source-options"><button id="add-api" class="primary">＋ 接入 OpenAI API Key</button><button id="discover" class="secondary">⌕ 重新发现本机登录</button><button id="login" class="secondary">＋ 登录另一个账号 ↗</button></div><p id="source-message" class="hint" role="status"></p><div id="source-list"></div><div class="dialog-footer muted">Pro / Plus 使用官方登录；官方 API Key 使用独立表单，无需编辑配置文件。</div></dialog>
 <dialog id="api-dialog"><form id="api-form"><div class="dialog-heading"><div><h2>接入 OpenAI 官方 API</h2><p>复用已有 Key，连接 api.openai.com；API 用量独立计费。</p></div><button type="button" class="close" data-close="api-dialog" aria-label="关闭">×</button></div><label for="api-label">账号名称</label><input id="api-label" required maxlength="60" value="我的 OpenAI API"><label for="api-key">已有 API Key</label><input id="api-key" type="password" autocomplete="off" spellcheck="false" required placeholder="仅在此本地页面输入，不要发送到聊天"><p id="api-destination" class="hint"></p><label class="consent"><input id="api-consent" type="checkbox" required>确认将已有 Key 保存在上述本机私有目录，用于 OpenAI 官方 API。接入只读取模型列表，推理按 API 用量计费。</label><p class="hint">Key 不会在页面回显。路由使用 API 模型还需勾选“允许 API 计费”；默认优先订阅额度。API 余额不能从模型目录推断。</p><p id="api-error" class="error-text" role="alert"></p><div class="dialog-footer"><button type="submit" id="connect-api" class="primary">验证 Key 并接入</button></div></form></dialog>
 
+<dialog id="note-dialog" aria-labelledby="note-title">
+  <form id="note-form">
+    <div class="dialog-heading">
+      <div><h2 id="note-title">账号备注</h2><p id="note-account"></p></div>
+      <button type="button" class="close" data-close="note-dialog" aria-label="关闭">×</button>
+    </div>
+    <label for="account-note">本机备注（可选）</label>
+    <input id="account-note" maxlength="60" autocomplete="off" placeholder="例如，日常开发">
+    <p class="hint">仅用于辨认账号，不改变路由或登录。留空保存可清除备注，请勿填写密钥。</p>
+    <p id="note-error" class="error-text" role="alert"></p>
+    <div class="dialog-footer"><button id="save-note" class="primary" type="submit">保存备注</button></div>
+  </form>
+</dialog>
+
 <dialog id="chat-dialog" aria-labelledby="chat-title">
   <div class="dialog-heading">
     <div><h2 id="chat-title">管理聊天</h2><p>设置只影响所选聊天，当前回复和工具调用保持不变。</p></div>

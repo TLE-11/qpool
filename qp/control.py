@@ -253,7 +253,7 @@ def resolve(native, body, headers, session, subject, compact=False):
                     raise CollectorError('原轮次不能触发订阅切换')
                 # A queued plan can outlive quota or the entry grant. Keep
                 # network checks outside the database write transaction.
-                native.validate_migration_target(binding['channel'])
+                native.validate_migration_target(binding['channel'], check_adapter=False)
                 validate_plan_route(native, plan['grant'], plan['route'])
             if not plan['turn']:
                 plan['turn'] = turn
@@ -267,6 +267,7 @@ def resolve(native, body, headers, session, subject, compact=False):
         detail.pop(METADATA_KEY, None)
         body['client_metadata'] = dict(metadata, **{'x-codex-turn-metadata': json.dumps(detail)})
     return dict(execution, route_pinned=pinned, start=start,
+                first_binding=first_binding and execution is plan,
                 bind_first_compact=compact and first_binding and execution is plan)
 
 

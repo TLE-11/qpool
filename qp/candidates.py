@@ -1,4 +1,7 @@
 """Native channel selection shared by live routing and read-only previews."""
+from contextlib import closing
+from functools import partial
+from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 
@@ -6,16 +9,16 @@ from . import ledger, pools
 from .collectors.base import CollectorError
 
 
-def _quota(db, pool, model, refresh, refreshed):
+def _quota(db, pool, model, refresh, refreshed, evaluate):
     aid = pool['account_id']
-    verdict = pools.evaluate(db, pool, model)
+    verdict = evaluate(db, pool, model)
     if verdict['state'] == 'unknown' and refresh is not None and aid not in refreshed:
         refreshed.add(aid)
         try:
             refresh(aid)
         except CollectorError:
             return 'unknown', '刷新失败，订阅额度待确认', None
-        verdict = pools.evaluate(db, pool, model)
+        verdict = evaluate(db, pool, model)
     if verdict['state'] == 'ready':
         return 'available', '订阅额度可用', verdict.get('next_reset')
     if verdict['state'] == 'unknown':
@@ -34,10 +37,12 @@ def primary_accounts(config, route):
             if c['id'] in ids and c.get('type') == 'native' and c.get('available', True)}
 
 
-def choose(config, db, route, group, *, bound_account=None, manual_model=None, refresh=None):
-    """Return (channel, error, public options). Without refresh, only read quota snapshots."""
+def choose(config, db, route, group, *, bound_account=None, manual_model=None, refresh=None,
+           live=False, snapshot_time=None):
+    """Return (channel, error, options). Live callers may stop before listing options."""
     if isinstance(db, sqlite3.Connection):
         db = SimpleNamespace(conn=db)
+    evaluate = pools.evaluate if snapshot_time is None else partial(pools.evaluate, now=snapshot_time)
     by_id = {c['id']: c for c in config['channels']}
     ids = route['primary'] if group == 'primary' else route['regular'] + route['primary']
     if manual_model is not None:
@@ -74,7 +79,10 @@ def choose(config, db, route, group, *, bound_account=None, manual_model=None, r
             elif pool['kind'] != 'subscription':
                 reason = '此渠道不支持订阅额度'
             else:
-                state, reason, reset = _quota(db, pool, channel['model'], refresh, refreshed)
+                state, reason, reset = _quota(db, pool, channel['model'], refresh, refreshed, evaluate)
+                # Only a subscription can win before all other accounts are checked.
+                if live and not dynamic and state == 'available':
+                    return channel, '', []
                 if state == 'unknown':
                     unknown = True
             rows.append((channel, dict(account_id=aid, model=channel['model'], state=state,
@@ -101,3 +109,23 @@ def choose(config, db, route, group, *, bound_account=None, manual_model=None, r
                                             else '按方案顺序选择')
             options.append(option)
     return selected, '' if selected else error, options
+
+
+def check_paid_fallback(config, db_path, route, group, channel):
+    """Recheck a first paid choice against one read snapshot, without polling or rerouting."""
+    if group not in ('regular', 'primary'):
+        raise CollectorError('无法确认原路由模型组，未转入付费 API')
+    try:
+        uri = Path(db_path).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute('BEGIN')
+            # BEGIN is deferred. Pin the snapshot before taking the clock reading.
+            conn.execute('SELECT 1 FROM quota_pools LIMIT 1').fetchone()
+            selected, error, _ = choose(config, conn, route, group, snapshot_time=ledger.now_utc())
+    except (sqlite3.Error, ledger.LedgerError) as exc:
+        raise CollectorError('无法确认订阅额度，未转入付费 API') from exc
+    if (not selected or config['accounts'][selected['account_id']]['agent'] != 'openai_api'
+            or dict(selected, available=selected.get('available', True)) !=
+            dict(channel, available=channel.get('available', True))):
+        raise CollectorError(error or '订阅额度或路由已变化，未转入付费 API，请重新提问')

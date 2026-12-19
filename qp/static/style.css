@@ -27,6 +27,9 @@ progress{appearance:none;width:100%;height:5px;border:0;border-radius:6px;backgr
 .preview-option strong{font-weight:550;line-height:1.8}
 .preview-option p{margin:2px 0 0}
 #chat-dialog{width:570px}
+#note-dialog{width:480px}
+.account-top h3,#note-account,.receipt-account{overflow-wrap:anywhere}
+.receipt-account{white-space:normal;min-width:155px;max-width:250px;line-height:1.5}
 .chat-link{padding:5px 0 0;color:var(--green);font-size:12px}
 .chat-link:hover{text-decoration:underline}
 .chat-binding p{overflow-wrap:anywhere}
