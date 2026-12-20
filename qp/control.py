@@ -199,7 +199,8 @@ def resolve(native, body, headers, session, subject, compact=False):
         start = None
         first_binding = False
         binding = plan.get('binding') or {}
-        move = binding.get('move_created')
+        automatic = binding.get('auto_move')
+        move = binding.get('move_created', automatic)
         if callback:
             _, original, model, account = callback
             if (plan['turn'] != original or plan['mode'] != 'qpool' or plan['model'] != model
@@ -212,7 +213,12 @@ def resolve(native, body, headers, session, subject, compact=False):
                                   UNION ALL SELECT binding FROM legacy_bindings WHERE session=?""",
                                (session, session)).fetchone()
             source = json.loads(saved['binding']) if saved and saved['binding'] else None
-            if move is not None:
+            if automatic:
+                if (not source or digest(json.dumps(source, sort_keys=True)) != automatic['source']
+                        or db.execute("SELECT 1 FROM legacy_migrations WHERE session=? AND state='pending'",
+                                      (session,)).fetchone()):
+                    raise CollectorError('原会话或手动切换计划已变化，未自动切换')
+            elif move is not None:
                 migration = db.execute("""SELECT previous_binding FROM legacy_migrations WHERE session=?
                                           AND state='pending' AND target=? AND created=?""",
                                        (session, account, move)).fetchone()

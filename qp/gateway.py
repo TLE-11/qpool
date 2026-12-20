@@ -162,7 +162,8 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
         body['model'] = channel['model']
         # All local checks (including quota after waiting for the adapter)
         # precede the durable dispatch boundary. Never undo an upstream attempt.
-        move = binding.pop('move_created', None)
+        automatic = binding.pop('auto_move', None)
+        move = binding.pop('move_created', automatic)
         start = switch_plan and switch_plan['start']
         paid_group = binding.pop('paid_group', None)
         # A first compaction can already have pinned the preselected API.
@@ -186,17 +187,26 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
                 if native.grant != grant or native.active != route:
                     raise CollectorError('入口已停用或更新，未转入付费 API')
             if move is not None:
-                native.commit_migration(conn, session, binding, move)
-                if switch_turn:
-                    conn.execute('INSERT OR REPLACE INTO desktop_turns VALUES (?,?,?,?,?)',
-                                 (session, switch_turn, 'qpool', switch_model, digest(switch_identity)))
+                if automatic:
+                    conn.execute('BEGIN IMMEDIATE')
+                    native.commit_failover(conn, session, route, binding, automatic,
+                                           switch_legacy_account or legacy_account)
+                    if native.grant != grant:
+                        raise CollectorError('入口已变化，未自动切换')
+                else:
+                    native.commit_migration(conn, session, binding, move)
             elif publish:
                 native.write_binding(conn, switch_plan['route'] if switch_plan else route,
                                      session, binding, switch_legacy_account or legacy_account)
+            if switch_turn and (move is not None or (native.active or {}).get('auto_failover') is True):
+                conn.execute('INSERT OR REPLACE INTO desktop_turns VALUES (?,?,?,?,?)',
+                             (session, switch_turn, 'qpool', switch_model, digest(switch_identity)))
             if start:
                 control.start_plan(conn, session, switch_identity, *start)
             if account['agent'] == 'openai_api':
                 policy = paid_reason if first_paid else '沿用会话已绑定的付费 API'
+            elif automatic:
+                policy = '额度耗尽，已自动切换订阅并沿用原模型'
             else:
                 policy = native.account_policy(conn, session, binding, approval=approval,
                                                legacy=bool(legacy_account or switch_legacy_account), migrated=move is not None)

@@ -33,6 +33,27 @@ class MigrationTests(unittest.TestCase):
         with self.native.receipts() as c:
             return dict(c.execute('SELECT * FROM legacy_bindings').fetchone())
 
+    def test_automatic_move_keeps_builtin_login_and_can_be_followed_by_manual_move(self):
+        import sqlite3
+        plus, _, body = self.fixture()
+        self.native.save_route(dict(self.native.active, auto_failover=True, apply_to_active=True))
+        def send():
+            return self.request(body, token='synthetic-access-secret', path='/legacy/v1/responses')[0]
+        with sqlite3.connect(self.native.db_path) as db:
+            db.execute('UPDATE quota_entries SET used_percent=100 WHERE pool_id=?', (self.aid+'-subscription',))
+        body['input'].append({'role':'user', 'content':'继续旧聊天'})
+        self.assertEqual(200, send())
+        self.assertEqual(self.aid, self.state()['account'])
+        self.assertEqual(plus, json.loads(self.state()['binding'])['channel']['account_id'])
+        self.assertEqual(body['input'], self.requests[-1][1]['input'])
+        self.native.bindings.clear()
+        with sqlite3.connect(self.native.db_path) as db:
+            db.execute('UPDATE quota_entries SET used_percent=10')
+        self.schedule(self.aid)
+        body['input'].append({'role':'user', 'content':'切回'})
+        self.assertEqual(200, send())
+        self.assertEqual(self.aid, json.loads(self.state()['binding'])['channel']['account_id'])
+
     def test_new_user_boundary_preserves_history_and_source_identity(self):
         plus, _, body = self.fixture()
         self.assertEqual('pending', self.schedule(plus)['state'])

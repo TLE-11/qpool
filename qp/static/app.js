@@ -62,7 +62,7 @@ function renderAccounts(){
     btn(note?'修改备注':'添加备注',()=>openNote(a)));target.append(card);
  });
 }
-function renderRoutes(){const target=$('route-list');target.replaceChildren();if(!state.native.routes.length){target.append(empty('创建第一条路由','选择已接入账号的模型，保存后即可在 Codex 入口启用。',btn('新建路由',()=>openRoute(),'primary')));return;}state.native.routes.forEach(r=>{const card=el('article',null,'route-card');add(card,add(el('div',null,'route-card-head'),el('h2',r.name),badge(state.native.active?.id===r.id?'使用中':'已保存',state.native.active?.id===r.id?'good':'')),el('p',modeLabel(r.mode)+' · '+(r.account_strategy==='earliest_reset'?'优先使用更早重置的订阅':'按组内顺序选择订阅')));if(r.decision)card.append(el('p','决策：'+(r.decision.provider==='account'?channelLabel(r.decision.channel_id):'HiRoute 服务')+' · 最长 '+r.decision.timeout_seconds+' 秒','hint'));for(const [key,label] of [['regular','常规组'],['primary','主力组']]){if(key==='regular'&&r.mode==='fixed')continue;card.append(add(el('div',null,'route-group'),el('span',label),el('strong',r[key].map(channelLabel).join('；'))));}card.append(add(el('div',null,'route-actions'),btn('编辑方案',()=>openRoute(r),'secondary'),btn('用于 Codex →',()=>{show('agents');$('agent-route').value=r.id;},'quiet')));target.append(card);});}
+function renderRoutes(){const target=$('route-list');target.replaceChildren();if(!state.native.routes.length){target.append(empty('创建第一条路由','选择已接入账号的模型，保存后即可在 Codex 入口启用。',btn('新建路由',()=>openRoute(),'primary')));return;}state.native.routes.forEach(r=>{const card=el('article',null,'route-card');add(card,add(el('div',null,'route-card-head'),el('h2',r.name),badge(state.native.active?.id===r.id?'使用中':'已保存',state.native.active?.id===r.id?'good':'')),el('p',modeLabel(r.mode)+' · '+(r.account_strategy==='earliest_reset'?'优先使用更早重置的订阅':'按组内顺序选择订阅')));if(r.auto_failover)card.append(el('p','额度耗尽后，下一次提问自动切换订阅','hint'));if(r.decision)card.append(el('p','决策：'+(r.decision.provider==='account'?channelLabel(r.decision.channel_id):'HiRoute 服务')+' · 最长 '+r.decision.timeout_seconds+' 秒','hint'));for(const [key,label] of [['regular','常规组'],['primary','主力组']]){if(key==='regular'&&r.mode==='fixed')continue;card.append(add(el('div',null,'route-group'),el('span',label),el('strong',r[key].map(channelLabel).join('；'))));}card.append(add(el('div',null,'route-actions'),btn('编辑方案',()=>openRoute(r),'secondary'),btn('用于 Codex →',()=>{show('agents');$('agent-route').value=r.id;},'quiet')));target.append(card);});}
 function renderAgent(){const n=state.native,select=$('agent-route'),previous=select.value;select.replaceChildren();if(!n.routes.length){const o=el('option','请先创建路由方案');o.value='';select.append(o);}n.routes.forEach(r=>{const o=el('option',r.name+' · '+modeLabel(r.mode));o.value=r.id;select.append(o);});select.value=n.routes.some(r=>r.id===previous)?previous:n.active?.id||n.routes[0]?.id||'';$('enable-agent').disabled=!n.routes.length||!n.codex_installed;$('launch-agent').disabled=!n.active;$('copy-entry').disabled=!n.active;$('disable-agent').disabled=!n.active;$('agent-status').textContent=n.active?'已启用 · '+n.active.name:'未启用';$('agent-status').className='badge '+(n.active?'good':'');$('entry-command').textContent=n.entry_command||'启用路由后自动生成入口';$('dependency-status').textContent='Codex CLI '+(n.codex_installed?'已找到':'未安装')+' · 本地适配器 '+(n.adapter_installed?'已找到':'未安装');if(!$('agent-cwd').value)$('agent-cwd').value=state.cwd;const d=n.desktop||{};$('connect-desktop').disabled=!n.active||(d.connected&&!d.needs_upgrade);$('connect-desktop').textContent='接入常驻入口';$('install-control').disabled=!d.connected||!d.hot_switch;$('desktop-native').disabled=!d.connected||!d.hot_switch||d.switch_mode==='native';$('desktop-qpool').disabled=!d.connected||!d.hot_switch||!n.active||d.switch_mode==='qpool';$('restore-desktop').disabled=!d.can_restore;$('desktop-status').textContent=d.connected?(d.hot_switch?'默认模式：'+(d.switch_mode==='native'?'原生直通':'qpool 路由'):'旧版桌面入口'):'未接入';$('desktop-status').className='badge '+(d.connected?'good':'');$('desktop-detail').textContent=d.error||('配置：'+(d.config_path||'')+(d.backup_path?' · 备份：'+d.backup_path:''))+(d.legacy_resume_command?' · 旧聊天使用当前原生登录账号继续：'+d.legacy_resume_command:'');}
 function accountNote(id){
   const notes=state.native.account_notes||{};
@@ -216,6 +216,7 @@ function openRoute(route=null){
   $('route-name').value=route?.name||'日常开发';
   $('route-allow-api').checked=route?.allow_api===true;
   $('account-strategy').value=route?.account_strategy||'ordered';
+  $('auto-failover').checked=route?.auto_failover===true;
   $('route-save-hint').textContent=editingActive?'当前轮继续用原方案，新规则从下一轮生效。若有请求正在传输，本次不会应用，请在请求结束后重试。':'保存并启用后，请打开新的 Codex 会话。';
   $('save-route').textContent=editingActive?'应用到当前方案':'保存路由';
   $('save-route').className=editingActive?'primary':'secondary';
@@ -230,7 +231,18 @@ function openRoute(route=null){
   $('route-dialog').showModal();
 }
 
+function showFailoverAccounts(){
+  const summary=$('failover-accounts');
+  summary.hidden=!$('auto-failover').checked;
+  const selected=new Set(selectedGroups.primary);
+  const ids=new Set(channels().filter(c=>selected.has(c.id)).map(c=>c.account_id));
+  const labels=state.accounts.filter(a=>a.agent==='codex'&&ids.has(a.id)).map(a=>accountLabel(a.id));
+  summary.textContent=labels.length<2?'请在主力组选择至少两个订阅账号。':'可共享历史的订阅账号包括 '+labels.join('、');
+}
+$('auto-failover').onchange=showFailoverAccounts;
+
 function renderPickers(){
+  showFailoverAccounts();
   const all=channels().map(c=>c.id);
   for(const group of ['regular','primary']){
     const chosen=selectedGroups[group],other=group==='regular'?'primary':'regular';
@@ -331,7 +343,7 @@ function routeChanged(){
 function routeData(){
   const mode=document.querySelector('[name="route-mode"]:checked').value;
   const data={id:editingRoute,name:$('route-name').value,mode,allow_api:$('route-allow-api').checked,
-    account_strategy:$('account-strategy').value,
+    account_strategy:$('account-strategy').value,auto_failover:$('auto-failover').checked,
     regular:mode==='fixed'?[]:selectedGroups.regular,primary:selectedGroups.primary};
   if(mode==='model')data.decision=decisionData();
   return data;

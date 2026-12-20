@@ -50,6 +50,27 @@ class CandidateTests(unittest.TestCase):
                                        ('special', special), ('report', 1)]]
         pools.apply_snapshot(self.db, self.config, aid, readings, self.now + timedelta(seconds=offset))
 
+    def test_only_verified_exhaustion_allows_same_model_subscription_failover(self):
+        self.snapshot('plus', exhausted='five_hour')
+        self.snapshot('pro')
+        source = next(c for c in self.config['channels'] if c['id'] == 'plussmall')
+        def target(**changes):
+            route = dict(self.route, auto_failover=True)
+            route.update(changes)
+            return candidates.failover_target(self.config, self.db, route, source, 'regular')
+        self.assertIsNone(target(auto_failover=False))
+        self.assertEqual('prosmall', target()['id'])
+        with self.assertRaises(CollectorError):
+            target(regular=['plussmall', 'apismall'])
+        self.snapshot('pro', exhausted='seven_day', offset=1)
+        with self.assertRaises(CollectorError):
+            target()
+        self.db.conn.execute("UPDATE quota_entries SET last_synced_at=NULL WHERE pool_id='plus' AND window_key='seven_day'")
+        self.assertIsNone(target())
+        self.db.conn.commit()
+        self.snapshot('plus', offset=1, exhausted='special')
+        self.assertIsNone(target())
+
     def test_preview_ranks_accounts_using_only_selected_models_limit_windows(self):
         self.snapshot('plus', five=60, week=90, special=10)
         self.snapshot('pro', five=120, week=20)

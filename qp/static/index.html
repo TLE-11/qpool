@@ -80,8 +80,11 @@
     <option value="ordered">按组内顺序</option>
     <option value="earliest_reset">优先使用额度更早重置的订阅</option>
   </select>
-  <p class="hint">勾选后可在组内拖动排序，也可用 ↑ ↓ 调整优先级。按顺序选择时，账号首次出现的位置决定账号顺序，同一账号内再按模型顺序选择。已有会话继续使用绑定账号。</p>
+  <p class="hint">勾选后可在组内拖动排序，也可用 ↑ ↓ 调整优先级。按顺序选择时，账号首次出现的位置决定账号顺序，同一账号内再按模型顺序选择。已有会话默认保持原账号。</p>
   <div class="model-columns"><div id="regular-column"><h3>常规模型</h3><p>需求明确、可按已有方式完成的任务</p><div id="regular-models" class="model-picker"></div></div><div><h3>主力模型</h3><p>复杂任务，以及判断不明确的任务</p><div id="primary-models" class="model-picker"></div></div></div><label class="consent"><input id="route-allow-api" type="checkbox">允许此方案使用 API 计费模型（订阅额度优先）</label>
+  <label class="consent"><input id="auto-failover" type="checkbox" aria-describedby="failover-hint">额度耗尽时自动切换订阅账号</label>
+  <p class="hint" id="failover-hint">开启即允许本方案下的聊天将历史上下文发送给主力组中其他已选订阅账号。仅在新提问时切换，目标账号须已选中原模型。不会转到付费 API，也不会重发中断的请求。</p>
+  <p class="hint" id="failover-accounts" hidden></p>
   <section class="route-preview">
     <h3>预览新会话</h3>
     <p class="hint">按当前配置和本地额度记录试算。预览不会调用模型、刷新额度或保存方案。</p>

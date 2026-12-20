@@ -111,6 +111,53 @@ def choose(config, db, route, group, *, bound_account=None, manual_model=None, r
     return selected, '' if selected else error, options
 
 
+def failover_target(config, db, route, previous, group, *, refresh=None, snapshot_time=None):
+    """Keep the original model. Only exhausted subscriptions may transfer history."""
+    if isinstance(db, sqlite3.Connection):
+        db = SimpleNamespace(conn=db)
+    if route.get('auto_failover') is not True:
+        return None
+    source = previous['account_id']
+    primary = primary_accounts(config, route)
+    by_id = {c['id']: c for c in config['channels']}
+    ordered = route['primary'] + route['regular']
+    if (source not in primary or previous['id'] not in ordered or by_id.get(previous['id']) != previous
+            or not previous.get('available', True) or config['accounts'][source]['agent'] != 'codex'):
+        return None
+    # A model-specific limit must not mask a usable fallback on this account.
+    ids = {previous['id']}
+    if group != 'manual':
+        ids.update(route['primary'])
+        if group == 'regular':
+            ids.update(route['regular'])
+    now = snapshot_time or ledger.now_utc()
+    for cid in ids:
+        c = by_id.get(cid)
+        if not c or c['account_id'] != source or not c.get('available', True):
+            continue
+        pool = config['pools'][c['pool_id']]
+        if (pool['kind'] != 'subscription' or not pools.evaluate(
+                db, pool, c['model'], now=now).get('confirmed_depletion')):
+            return None
+
+    # Keep the route's subscription order and reset policy, excluding even
+    # explicitly paid API channels. Only models selected in this route qualify.
+    targets = []
+    for cid in ordered:
+        c = by_id.get(cid)
+        if c and c['model'] == previous['model'] and c['account_id'] != source:
+            aid = c['account_id']
+            if (aid in primary and config['accounts'][aid]['agent'] == 'codex'
+                    and config['pools'][c['pool_id']]['kind'] == 'subscription'):
+                targets.append(cid)
+    eligible = dict(route, primary=targets, regular=[], allow_api=False)
+    selected, _, _ = choose(config, db, eligible, 'primary', live=True, refresh=refresh,
+                            snapshot_time=snapshot_time)
+    if not selected:
+        raise CollectorError('当前订阅额度已耗尽，其他订阅没有可用的同款模型，请同步额度或等待重置')
+    return selected
+
+
 def check_paid_fallback(config, db_path, route, group, channel):
     """Recheck a first paid choice against one read snapshot, without polling or rerouting."""
     if group not in ('regular', 'primary'):
