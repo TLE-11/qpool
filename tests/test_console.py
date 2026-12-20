@@ -1,6 +1,7 @@
 """Real local HTTP and CLI fixtures; no vendor requests or real credentials."""
 import contextlib
 import copy
+from datetime import datetime, timedelta
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -296,6 +297,66 @@ class ConsoleTests(Fixture):
                 self.assertIsNone(old.get('migration'))
             finally:
                 native.close()
+
+    def test_analytics_uses_local_dates_and_full_history_without_triggering_sync(self):
+        midnight = datetime(2026, 5, 8)
+        start = midnight.timestamp()
+        now = start + 3600
+        with self.console.native.receipts() as db:
+            db.executemany("""INSERT INTO requests
+                (id, started, account, account_id, account_agent, status, task_id, model_group,
+                 requested_group, input_tokens, output_tokens)
+                VALUES (?, ?, 'same', ?, 'codex', 'completed', ?, 'primary', 'regular', 0, 3)""",
+                [(str(i), start + i, 'one' if i else 'two', str(i)) for i in range(115)])
+            yesterday = (midnight - timedelta(days=1)).timestamp()
+            db.executemany("INSERT INTO requests(id,started,account,status) VALUES (?,?,'same','failed')",
+                           [('yesterday', yesterday), ('now', now), ('old', start + 1)])
+            for ident, scope, detail in [
+                ('route', 'route', dict(input_tokens=0, output_tokens=0, duration_ms=0, fallback=False)),
+                ('timeout', 'route', dict(input_tokens=None, output_tokens=None, duration_ms=1500, fallback=True)),
+                ('test', 'test', dict(input_tokens=999, output_tokens=999, duration_ms=999, fallback=False))]:
+                db.execute("INSERT INTO decisions (id,scope,created,detail) VALUES (?,?,?,?)",
+                           (ident, scope, start, json.dumps(detail)))
+        with patch('qp.analytics.time.time', return_value=now), patch('qp.pools.sync_accounts') as poll:
+            status, report = self.request('/api/analytics?days=1')
+            self.assertEqual(200, status, report)
+            self.assertEqual(start, report['start'])
+            totals = report['totals']
+            self.assertEqual((116, 115, 115, 115, 1), (totals['requests'], totals['tasks'], totals['primary'],
+                                                         totals['promoted'], totals['legacy']))
+            self.assertEqual((345, 115), (totals['tokens'], totals['reported']))
+            self.assertEqual({'one': 114, 'two': 1, None: 0},
+                             {a['account_id']: a['tasks'] for a in report['accounts']})
+            d = report['decisions']
+            self.assertEqual((2, 1, 1, 0, 0, 1500, 2), (d['count'], d['fallback'], d['reported'],
+                                                       d['input_tokens'], d['output_tokens'], d['duration_ms'], d['timed']))
+            self.assertEqual(117, self.request('/api/analytics?days=7')[1]['totals']['requests'])
+            poll.assert_not_called()
+        self.assertNotIn('analytics', self.request('/api/state')[1])
+        self.assertEqual(403, self.request('/api/analytics', extra={'X-Qpool-Request': '0'})[0])
+        for query in ('days=0', 'days=1&days=7', 'days=3', 'before=missing', 'scope=test'):
+            self.assertEqual(400, self.request('/api/analytics?' + query)[0])
+
+    def test_paid_history_has_stable_pages_and_uses_historical_account_type(self):
+        with self.console.native.receipts() as db:
+            db.executemany("""INSERT INTO requests (id, started, account_id, account_agent, account_policy, status, error)
+                           VALUES (?, ?, 'removed', 'openai_api', 'pinned', 'failed', 'private-last-error')""",
+                           [(str(i), 100000) for i in range(45)])
+            db.execute("INSERT INTO requests (id,started,account) VALUES ('old',100000,'OpenAI API')")
+        with patch('qp.analytics.time.time', return_value=100001):
+            summary = self.request('/api/analytics?days=7')[1]
+            self.assertEqual(45, summary['totals']['api_requests'])
+            self.assertIsNone(summary['totals']['tokens'])
+            self.assertIsNone(summary['decisions']['input_tokens'])
+            page, ids = summary, []
+            while True:
+                self.assertNotIn('private-last-error', json.dumps(page))
+                ids.extend(r['id'] for r in page['paid'])
+                if not page['next_paid']:
+                    break
+                self.assertLess(len(ids), 46)
+                page = self.request('/api/analytics?days=7&before=' + page['next_paid'])[1]
+            self.assertCountEqual([str(i) for i in range(45)], ids)
 
     def test_invalid_payload_does_not_produce_server_error(self):
         for payload in ({'task':'x','cwd':[]},{'task':'x','amount':True},{'task':'x','timeout':'bad'}, {'task':'x','min_tier':1.5}):

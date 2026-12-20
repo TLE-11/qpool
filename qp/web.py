@@ -7,9 +7,9 @@ from pathlib import Path
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from . import ledger, pools, profiles, routing, desktop, chat_routing
+from . import analytics, ledger, pools, profiles, routing, desktop, chat_routing
 from .native import Native
 from .collectors.base import CollectorError
 from .db import Database, default_db_path
@@ -69,6 +69,9 @@ class Console:
                     "tasks": self.manager.list(), "native": self.native.status()}
         finally:
             db.close()
+
+    def analytics(self, days, before=None):
+        return analytics.report(self.native, days, before)
 
     def save_settings(self, data):
         with self.config_lock:
@@ -187,6 +190,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/state":
                 self.respond(200, self.server.console.snapshot())
+            elif path == "/api/analytics":
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True, max_num_fields=2)
+                if set(query) - {'days', 'before'} or any(len(v) != 1 for v in query.values()):
+                    raise ValueError('无效的看板查询')
+                days = query.get('days', ['1'])[0]
+                if days not in ('1', '7', '30'):
+                    raise ValueError('请选择今天、近 7 天或近 30 天')
+                self.respond(200, self.server.console.analytics(int(days), query.get('before', [None])[0]))
             elif path == "/api/desktop/health":
                 native = self.server.console.native
                 self.respond(200, {'runtime': desktop.runtime_id(native.root), 'active': bool(native.active and native.grant)})
@@ -194,9 +205,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, self.server.console.manager.list())
             elif path.startswith("/api/tasks/"):
                 self.respond(200, self.server.console.manager.get(path.rsplit("/", 1)[1]))
-            elif path in ("/", "/app.js", "/style.css"):
+            elif path in ("/", "/app.js", "/analytics.js", "/style.css"):
                 file = "index.html" if path == "/" else path[1:]
-                mime = {"index.html": "text/html", "app.js": "application/javascript", "style.css": "text/css"}[file]
+                mime = {"html": "text/html", "js": "application/javascript", "css": "text/css"}[file.rsplit(".", 1)[1]]
                 self.respond(200, (STATIC / file).read_bytes(), mime + "; charset=utf-8")
             else:
                 self.respond(404, {"error": "页面不存在"})

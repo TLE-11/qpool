@@ -133,6 +133,12 @@ class Database:
             self.conn.execute("ALTER TABLE quota_pools ADD COLUMN last_attempt_at TEXT")
         self.conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_pool_window
             ON quota_entries(pool_id, scope, window_key) WHERE pool_id IS NOT NULL""")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS quota_reset_samples (
+            resets_at REAL NOT NULL, account_id TEXT NOT NULL, pool_id TEXT NOT NULL,
+            scope TEXT NOT NULL, window_key TEXT NOT NULL, observed_at REAL NOT NULL,
+            remaining_percent REAL,
+            PRIMARY KEY (resets_at, account_id, pool_id, scope, window_key)
+        ) WITHOUT ROWID""")
         self.conn.execute("""CREATE TABLE IF NOT EXISTS imported_usage (
             id INTEGER PRIMARY KEY, namespace TEXT NOT NULL, request_id TEXT,
             provider TEXT, source TEXT, model TEXT, pool_id TEXT REFERENCES quota_pools(id),

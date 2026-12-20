@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const names = {home:'首页',accounts:'账号与模型',routes:'路由方案',agents:'Agent 接入',sessions:'会话与用量'};
+const names = {home:'首页',accounts:'账号与模型',routes:'路由方案',agents:'Agent 接入',sessions:'会话与用量',analytics:'用量分析'};
 let state, editingRoute = null, loading = false, currentView = 'home', decisionVersion = 0;
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined&&text!==null)n.textContent=String(text);if(cls)n.className=cls;return n;}
 function add(n,...children){children.filter(Boolean).forEach(c=>n.append(c));return n;}
@@ -10,7 +10,20 @@ function notice(text,error=false){$('notice').hidden=false;$('notice').textConte
 function date(value){return value?new Date(typeof value==='number'?value*1000:value).toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'未知';}
 async function api(path,data){const options={headers:{'X-Qpool-Request':'1'}};if(data!==undefined){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(data);}const r=await fetch(path,options);const d=await r.json();if(!r.ok)throw new Error(d.error?.message||d.error||'操作失败');return d;}
 async function busy(button,action){const text=button.textContent;button.disabled=true;button.textContent='处理中…';try{return await action();}catch(e){notice(e.message,true);throw e;}finally{button.disabled=false;button.textContent=text;}}
-function show(view){currentView=names[view]?view:'home';document.querySelectorAll('.view').forEach(n=>n.hidden=n.id!==currentView);document.querySelectorAll('nav [data-view]').forEach(n=>{n.classList.toggle('active',n.dataset.view===currentView);if(n.dataset.view===currentView)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});$('breadcrumb').textContent=names[currentView];location.hash=currentView;}
+function show(view){
+  const previous = currentView;
+  currentView = Object.hasOwn(names, view) ? view : 'home';
+  document.querySelectorAll('.view').forEach(n => n.hidden = n.id !== currentView);
+  document.querySelectorAll('nav [data-view]').forEach(n => {
+    const active = n.dataset.view === currentView;
+    n.classList.toggle('active', active);
+    if (active) n.setAttribute('aria-current', 'page');
+    else n.removeAttribute('aria-current');
+  });
+  $('breadcrumb').textContent = names[currentView];
+  location.hash = currentView;
+  if (state && previous !== currentView && currentView === 'analytics') dashboard.load();
+}
 function empty(title,text,action){return add(el('div',null,'empty'),el('strong',title),el('p',text),action);}
 function channels(){return state.settings.channels.filter(c=>c.type==='native'&&c.native_supported!==false);}
 function channelLabel(id){const c=channels().find(c=>c.id===id);if(!c)return '模型已移除';return c.model+' · '+accountLabel(c.account_id);}
@@ -167,7 +180,29 @@ $('chat-migration').onsubmit=e=>{
 $('cancel-migration').onclick=e=>changeChat(e.currentTarget,'/api/sessions/migrate/cancel',
   {target_account_id:editingChats[$('chat-session').value].pending},'已撤销待生效的订阅切换。');
 
-async function refresh(){if(loading)return;loading=true;try{state=await api('/api/state');if(state.native.audit_error)notice(state.native.audit_error,true);renderHome();renderAccounts();renderRoutes();renderAgent();renderSessions($('session-list'),state.native.sessions);renderDecisions();}catch(e){notice('无法连接本地服务：'+e.message,true);}finally{loading=false;}}
+async function refresh(manual = false){
+  if (loading) {
+    if (manual && state && currentView === 'analytics') dashboard.load();
+    return;
+  }
+  loading = true;
+  const first = !state;
+  try {
+    state = await api('/api/state');
+    if (state.native.audit_error) notice(state.native.audit_error, true);
+    renderHome();
+    renderAccounts();
+    renderRoutes();
+    renderAgent();
+    renderSessions($('session-list'), state.native.sessions);
+    renderDecisions();
+    if ((first || manual) && currentView === 'analytics') dashboard.load();
+  } catch (error) {
+    notice('无法连接本地服务：' + error.message, true);
+  } finally {
+    loading = false;
+  }
+}
 async function discover(){ $('source-message').textContent='正在发现本机 Codex 登录…';try{const data=await api('/api/accounts/discover',{});$('source-list').replaceChildren();$('source-message').textContent=data.sources.length?'找到 '+data.sources.length+' 个登录。接入时会校验额度并加载模型。':'未找到可用登录，可以点击“登录另一个账号”。';data.sources.forEach(s=>{const b=btn(s.connected?'已接入':s.reconnect?'重新关联此登录':'接入此账号',async button=>{try{await busy(button,()=>api('/api/accounts/connect',{source_id:s.id}));$('source-message').textContent='账号已接入，额度和模型已载入。';await refresh();await discover();notice('账号接入成功，现在可以创建路由。');}catch(e){$('source-message').textContent=e.message;}},'primary');b.disabled=s.connected;$('source-list').append(add(el('div',null,'source-item'),el('span','⌘','app-icon'),add(el('div'),el('h3',s.hint+' · '+s.plan),el('p',s.location),el('p','账号 '+s.identity,'hint')),b));});}catch(e){$('source-message').textContent=e.message;}}
 async function openAccounts(){if(!$('account-dialog').open)$('account-dialog').showModal();await discover();}
 let editingActive=false,activeRevision,selectedGroups;
@@ -373,7 +408,9 @@ $('decision-account-fields').append(policyLabel,policySelect);
 $('decision-provider').addEventListener('change',updateDecisionProvider);
 $('route-form').addEventListener('input',routeChanged);
 document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>show(b.dataset.view)));document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>$(b.dataset.close).close()));document.querySelectorAll('[name="route-mode"]').forEach(i=>i.addEventListener('change',updateMode));
-$('refresh').onclick=refresh;$('add-account').onclick=openAccounts;$('discover').onclick=discover;$('new-route').onclick=()=>openRoute();
+document.querySelectorAll('[data-days]').forEach(b=>b.onclick=()=>dashboard.load(Number(b.dataset.days)));
+$('refresh').onclick=()=>refresh(true);
+$('add-account').onclick=openAccounts;$('discover').onclick=discover;$('new-route').onclick=()=>openRoute();
 $('login').onclick=async()=>{try{const result=await busy($('login'),()=>api('/api/accounts/login',{}));$('source-message').textContent=result.message;}catch(e){$('source-message').textContent=e.message;}};
 async function submitDialog(name,button,save){
   const dialog=$(name+'-dialog');

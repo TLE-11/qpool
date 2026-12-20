@@ -148,8 +148,48 @@ print(json.dumps({'subject': data['account_id'], 'model': sys.argv[1], 'task': s
         self.db.conn.execute("""CREATE TRIGGER reject_week BEFORE UPDATE ON quota_entries
             WHEN NEW.window_key='seven_day' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
-            self.snapshot(five=90, at=self.now + timedelta(seconds=1))
+            self.snapshot(five=90, at=self.now + timedelta(minutes=90))
         self.assertEqual(20, self.db.conn.execute("SELECT used_percent FROM quota_entries WHERE pool_id='A-sub' AND window_key='five_hour'").fetchone()[0])
+        self.assertEqual(0, pools.reset_summary(self.db.conn, 0, self.now.timestamp() + 7201)[0]["sampled"])
+
+    def test_reset_summary_uses_last_valid_reading_per_window_in_closed_cycles(self):
+        first = self.now + timedelta(hours=2)
+        self.snapshot(five=80, at=first - timedelta(hours=1))
+        self.assertTrue(self.snapshot(five=5, at=first - timedelta(minutes=61))["ignored"])
+        self.snapshot(five=None, at=first - timedelta(minutes=50))
+        pools.apply_snapshot(self.db, self.config, "A", self.readings(30)[:1], first - timedelta(minutes=40))
+        self.snapshot(five=5, at=first)  # no longer a pre-reset observation
+        self.assertEqual([], pools.reset_summary(self.db.conn, 0, first.timestamp()))
+        self.now += timedelta(hours=5)
+        second = self.now + timedelta(hours=2)
+        self.snapshot(five=10, at=second - timedelta(minutes=30))
+        self.snapshot(five=100, at=second - timedelta(minutes=10))
+        with contextlib.closing(sqlite3.connect(self.db.path.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            a, b = pools.reset_summary(conn, first.timestamp(), second.timestamp() + 1)
+        self.assertEqual({"account_id": "A", "pool_id": "A-sub", "scope": "*", "window_key": "five_hour",
+                          "cycles": 2, "sampled": 2, "high_remaining": 1, "avg_remaining": 10,
+                          "last_remaining": 0, "last_reset": second.timestamp(), "last_gap_minutes": 10}, a)
+        self.assertEqual(("B", 1, 0, 0), (b["account_id"], b["cycles"], b["sampled"], b["high_remaining"]))
+        for key in ("avg_remaining", "last_remaining", "last_reset", "last_gap_minutes"):
+            self.assertIsNone(b[key])
+
+    def test_reset_summary_separates_scope_and_unknown_balance_and_omits_stats(self):
+        self.raw["accounts"][0]["pools"][0]["windows"] += [
+            {"key": "extra", "scope": "opus"}, {"key": "extra", "scope": "sonnet"},
+            {"key": "unknown"}, {"key": "spend", "role": "stat"}]
+        self.save()
+        config = profiles.load()
+        pools.register(self.db, config)
+        reset = self.now + timedelta(minutes=30)
+        readings = self.readings() + [
+            QuotaReading("codex", "extra", "extra", remaining_abs=4, total_abs=10, resets_at=reset),
+            QuotaReading("codex", "unknown", "unknown", remaining_abs=4, resets_at=reset),
+            QuotaReading("codex", "spend", "spend", used_percent=0, resets_at=reset)]
+        pools.apply_snapshot(self.db, config, "A", readings, self.now + timedelta(minutes=1))
+        rows = pools.reset_summary(self.db.conn, reset.timestamp(), reset.timestamp() + 1)
+        self.assertEqual([("unknown", "*", 1, 0, None), ("extra", "opus", 1, 1, 40), ("extra", "sonnet", 1, 1, 40)],
+                         [(r["window_key"], r["scope"], r["cycles"], r["sampled"], r["avg_remaining"]) for r in rows])
 
     def test_statistical_and_model_specific_windows(self):
         self.raw["accounts"][0]["pools"][0]["windows"] += [
@@ -499,6 +539,7 @@ class MigrationAcceptance(unittest.TestCase):
             backup = sqlite3.connect(str(path) + ".pre-pools-v1.bak")
             self.assertEqual(75, backup.execute("SELECT remaining FROM quota_entries").fetchone()[0])
             self.assertNotIn("pool_id", [r[1] for r in backup.execute("PRAGMA table_info(quota_entries)")])
+            self.assertEqual([], pools.reset_summary(backup, 0, 1))
             backup.close()
             reopened = Database(path)
             self.assertEqual(2, reopened.conn.execute("PRAGMA user_version").fetchone()[0])

@@ -41,7 +41,7 @@ class ControlTests(unittest.TestCase):
 
     def test_first_paid_plan_rechecks_subscriptions_but_started_turn_stays_bound(self):
         import sqlite3
-        accounts.APIAccountTests.subscription_priority_fixture(self)
+        _, paid = accounts.APIAccountTests.subscription_priority_fixture(self)
         accounts.APIAccountTests.use_real_api_adapter(self)
         with sqlite3.connect(self.native.db_path) as db:
             db.execute('UPDATE quota_entries SET used_percent=100')
@@ -64,6 +64,14 @@ class ControlTests(unittest.TestCase):
         body['input'].append({'type': 'function_call_output', 'call_id': 'tool', 'output': 'ok'})
         self.assertEqual(200, self.request(body)[0])
         self.assertEqual(['Bearer ' + accounts.KEY] * 2, [r[2]['Authorization'] for r in self.requests])
+        rows = self.completed_receipts()
+        report = self.console.analytics(1)
+        self.assertEqual((2, 1), (report['totals']['api_requests'], report['totals']['tasks']))
+        self.assertCountEqual([(r['id'], paid, r['account_policy']) for r in rows],
+                              [(r['id'], r['account_id'], r['account_policy']) for r in report['paid']])
+        self.assertIn('额度已耗尽', rows[0]['account_policy'])
+        self.assertEqual('沿用会话已绑定的付费 API', rows[1]['account_policy'])
+        self.assertNotIn(accounts.KEY, json.dumps(report))
 
     def test_native_pool_native_uses_effective_model_not_advertised_source_window(self):
         path = self.home / 'models_cache.json'
@@ -137,6 +145,9 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(200, self.request(previous_compact, path='/switch/v1/responses/compact')[0])
         self.assertEqual('gpt-test-small', self.requests[-1][1]['model'])
         self.assertEqual(200, self.request(self.controlled(next_plan))[0])
+        # Neither compaction nor the tool callback starts a task. The old group survives publication.
+        totals = self.console.analytics(1)['totals']
+        self.assertEqual((5, 2, 1, 1), (totals['requests'], totals['tasks'], totals['regular'], totals['primary']))
         self.native.disable()
         self.native.enable(self.route['id'])
         self.assertNotEqual(grant, self.native.grant)

@@ -237,7 +237,8 @@ class Native:
                decision TEXT, status TEXT, started REAL, duration REAL, input_tokens INTEGER,
                output_tokens INTEGER, error TEXT, actual_model TEXT)''')
             columns = {r['name'] for r in conn.execute('PRAGMA table_info(requests)')}
-            for name in ('decision_id', 'entry_mode', 'account_id', 'account_policy'):
+            for name in ('decision_id', 'entry_mode', 'account_id', 'account_policy',
+                         'account_agent', 'task_id', 'model_group', 'requested_group'):
                 if name not in columns:
                     conn.execute(f'ALTER TABLE requests ADD COLUMN {name} TEXT')
             conn.execute('CREATE TABLE IF NOT EXISTS account_notes (account_id TEXT PRIMARY KEY, note TEXT NOT NULL)')
@@ -264,6 +265,8 @@ class Native:
                 (id TEXT PRIMARY KEY, created REAL, route TEXT, session TEXT, scope TEXT, detail TEXT)''')
             conn.execute('CREATE INDEX IF NOT EXISTS requests_session ON requests(session)')
             conn.execute('CREATE INDEX IF NOT EXISTS requests_started ON requests(started DESC)')
+            conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS requests_task ON requests(task_id) WHERE task_id IS NOT NULL')
+            conn.execute("CREATE INDEX IF NOT EXISTS requests_paid ON requests(started DESC, id DESC) WHERE account_agent='openai_api'")
             conn.execute('CREATE INDEX IF NOT EXISTS decisions_created ON decisions(created DESC)')
             conn.execute('CREATE TABLE IF NOT EXISTS legacy_bindings (session TEXT PRIMARY KEY, account TEXT NOT NULL, route TEXT NOT NULL, binding TEXT)')
             conn.execute('CREATE TABLE IF NOT EXISTS session_bindings (session TEXT PRIMARY KEY, route TEXT NOT NULL, binding TEXT NOT NULL)')
@@ -1129,6 +1132,7 @@ class Native:
                 channel = self.migration_channel(config, route, migration['target'], binding['channel']['model'])
                 self.validate_migration_target(channel, check_adapter=not defer_migration)
                 moved = dict(binding, turn=turn, user_count=len(users), channel=channel,
+                             task_id=secrets.token_hex(12), model_group='retained', requested_group=None,
                              decision='已授权原地迁移：保留历史与原模型，执行账号切至目标订阅', decision_id=None)
                 moved.pop('control_token', None)
                 if preselect or defer_migration:
@@ -1190,14 +1194,18 @@ class Native:
                 db.close()
             if selected is None:
                 raise CollectorError(error)
+            # One opaque ID per new routing choice, independent of prompt content
+            # and of control tokens. Tools and retries reuse the persisted choice.
+            actual_group = 'regular' if group == 'regular' and selected['id'] in route['regular'] else 'primary'
             binding = {'turn': turn, 'user_count': len(users), 'channel': selected, 'decision': why, 'route': route['name'],
-                       'decision_id': judgment['id'] if judgment else None}
+                       'decision_id': judgment['id'] if judgment else None, 'task_id': secrets.token_hex(12),
+                       'requested_group': None if manual else group,
+                       'model_group': 'retained' if manual else actual_group}
             if automatic_account:
                 binding['automatic_account'] = True
             if bound is None and config['accounts'][selected['account_id']]['agent'] == 'openai_api':
                 # A provisional API choice cannot pin the chat before dispatch.
                 binding['paid_group'] = group
-                binding['account_policy'] = '自动路由，方案允许计费且未选中可用订阅'
             else:
                 if bound is None:
                     binding['account_policy'] = ('自动路由，优先选择更早重置的订阅'
