@@ -45,6 +45,49 @@ def register(db: Database, config: Dict[str, Any]) -> None:
                  pool["cost_per_unit"], pool.get("expires_at"), windows, pool["max_age_seconds"], last))
 
 
+def _save_reset_sample(conn, pool, window, reading, remaining, observed_at):
+    """Keep the latest usable observation per subscription limit and reset."""
+    if pool["kind"] != "subscription" or window["role"] != "limit" or not reading.resets_at:
+        return
+    reset, observed = reading.resets_at.timestamp(), observed_at.timestamp()
+    if reset <= observed:
+        return
+    percent = None
+    if reading.used_percent is not None:
+        percent = 100 - reading.used_percent
+    elif reading.total_abs and remaining is not None and 0 <= remaining <= reading.total_abs:
+        percent = remaining / reading.total_abs * 100
+    # Count a known cycle with no balance, but don't erase an earlier valid reading.
+    conn.execute("""INSERT INTO quota_reset_samples
+        (resets_at, account_id, pool_id, scope, window_key, observed_at, remaining_percent)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(resets_at, account_id, pool_id, scope, window_key) DO UPDATE SET
+            observed_at=excluded.observed_at, remaining_percent=excluded.remaining_percent
+        WHERE excluded.remaining_percent IS NOT NULL""",
+        (reset, pool["account_id"], pool["id"], window["scope"], window["key"], observed, percent))
+
+
+def reset_summary(conn, start, end):
+    """Count resets in [start, end) in Unix seconds. Only the last hour is sampled."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_reset_samples'").fetchone():
+        return []  # A read-only dashboard can open a ledger before its first upgrade.
+    rows = conn.execute("""WITH cycles AS (
+            SELECT account_id, pool_id, scope, window_key, resets_at,
+                   CASE WHEN resets_at - observed_at <= 3600 THEN remaining_percent END AS pct
+            FROM quota_reset_samples WHERE resets_at >= ? AND resets_at < ?
+        ), totals AS (
+            SELECT account_id, pool_id, scope, window_key, COUNT(*) AS cycles,
+                   COUNT(pct) AS sampled, COUNT(CASE WHEN pct >= 20 THEN 1 END) AS high_remaining,
+                   AVG(pct) AS avg_remaining, MAX(CASE WHEN pct IS NOT NULL THEN resets_at END) AS last_reset
+            FROM cycles GROUP BY account_id, pool_id, scope, window_key
+        )
+        SELECT t.*, s.remaining_percent AS last_remaining, (s.resets_at - s.observed_at) / 60 AS last_gap_minutes
+        FROM totals t LEFT JOIN quota_reset_samples s ON s.resets_at=t.last_reset
+            AND s.account_id=t.account_id AND s.pool_id=t.pool_id AND s.scope=t.scope AND s.window_key=t.window_key
+        ORDER BY t.account_id, t.pool_id, t.scope, t.window_key""", (start, end))
+    return [dict(row) for row in rows]
+
+
 def apply_snapshot(db: Database, config: Dict[str, Any], account_id: str,
                    readings: List[Any], observed_at: datetime) -> Dict[str, Any]:
     """All configured pools of one account update atomically; a late batch is ignored."""
@@ -109,6 +152,7 @@ def apply_snapshot(db: Database, config: Dict[str, Any], account_id: str,
                      r.window_key, r.window_seconds, r.used_percent, stamp, stamp, stamp,
                      pool["id"], window["scope"], window["role"],
                      ledger.iso(r.resets_at) if r.resets_at else None))
+                _save_reset_sample(db.conn, pool, window, r, remaining, observed_at)
                 updated += 1
             db.conn.execute("UPDATE quota_pools SET last_batch_at=?, last_attempt_at=? WHERE id=?",
                             (stamp, stamp, pool["id"]))

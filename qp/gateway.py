@@ -182,7 +182,7 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
                 # Wait for the receipt writer before taking the final quota snapshot.
                 # A declined fallback must leave both the plan and chat unbound.
                 conn.execute('BEGIN IMMEDIATE')
-                candidates.check_paid_fallback(profiles.load(), native.db_path, route, paid_group, channel)
+                paid_reason = candidates.check_paid_fallback(profiles.load(), native.db_path, route, paid_group, channel)
                 if native.grant != grant or native.active != route:
                     raise CollectorError('入口已停用或更新，未转入付费 API')
             if move is not None:
@@ -195,13 +195,22 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
                                      session, binding, switch_legacy_account or legacy_account)
             if start:
                 control.start_plan(conn, session, switch_identity, *start)
-            policy = native.account_policy(conn, session, binding, approval=approval,
-                                           legacy=bool(legacy_account or switch_legacy_account), migrated=move is not None)
+            if account['agent'] == 'openai_api':
+                policy = paid_reason if first_paid else '沿用会话已绑定的付费 API'
+            else:
+                policy = native.account_policy(conn, session, binding, approval=approval,
+                                               legacy=bool(legacy_account or switch_legacy_account), migrated=move is not None)
+            # Mark the first non-compaction dispatch, in the receipt transaction.
+            # Keep retries and tools as requests, even across a restart or midnight.
+            task = None if path.endswith('/compact') or switch_compact else binding.get('task_id')
             conn.execute('''INSERT INTO requests
-                (id,session,route,account,model,decision,status,started,decision_id,account_id,account_policy)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)''', (request_id, session, binding['route'], account.get('label', account['id']),
-                channel['model'], binding['decision'], 'running', started, binding.get('decision_id'),
-                channel['account_id'], policy))
+                (id,session,route,account,model,decision,status,started,decision_id,account_id,account_policy,
+                 account_agent,model_group,requested_group,task_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                        CASE WHEN NOT EXISTS (SELECT 1 FROM requests WHERE task_id=?) THEN ? END)''',
+                (request_id, session, binding['route'], account.get('label', account['id']), channel['model'],
+                 binding['decision'], 'running', started, binding.get('decision_id'), channel['account_id'], policy,
+                 account['agent'], binding.get('model_group'), binding.get('requested_group'), task, task))
         receipt = request_id
         if publish:
             native.bindings.pop(key, None)

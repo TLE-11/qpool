@@ -194,7 +194,9 @@ class Engine:
                 channel = next(c for c in config['channels'] if c['id'] == settings['channel_id']
                                and c.get('type') == 'native' and c.get('available', True))
                 aid = channel['account_id']
-                base.update(model=channel['model'], account_id=aid, account=config['accounts'][aid].get('label', aid))
+                account = config['accounts'][aid]
+                base.update(model=channel['model'], account_id=aid, account_agent=account['agent'],
+                            account=account.get('label', aid))
             except (CollectorError, StopIteration, KeyError):
                 return dict(base, duration_ms=round((time.monotonic() - started) * 1000),
                             history_partial=incoming['history_partial'], failure='unavailable',

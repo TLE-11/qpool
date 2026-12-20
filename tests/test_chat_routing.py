@@ -109,6 +109,9 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertEqual([plus, plus, self.aid, self.aid],
                          [r['account_id'] for r in (first, tool, moved, latest)])
         self.assertEqual(self.aid, direct['account_id'])
+        report = self.console.analytics(1)
+        self.assertEqual((5, 3, 1, 1), tuple(report['totals'][k] for k in ('requests', 'tasks', 'retained', 'native')))
+        self.assertEqual({plus: 1, self.aid: 2}, {a['account_id']: a['tasks'] for a in report['accounts']})
         self.assertIn('原生直通', direct['account_policy'])
         self.assertIn('自动路由', first['account_policy'])
         self.assertIn('尚未生效', tool['account_policy'])

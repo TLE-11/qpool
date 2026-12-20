@@ -320,8 +320,8 @@ def forward_native(handler, path, body, session, subject):
             account_id = None
         with native.receipts() as db:
             db.execute('''INSERT INTO requests
-                (id,session,route,account,model,decision,status,started,entry_mode,account_id,account_policy)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                (id,session,route,account,model,decision,status,started,entry_mode,account_id,account_policy,account_agent)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,'codex')''',
                 (receipt, session, 'Codex 原生直通', 'Codex 当前登录', body['model'],
                  '原生账号和模型；本地仅转发', 'running', started, 'native',
                  account_id, '原生直通：使用当前 Codex 登录账号'))

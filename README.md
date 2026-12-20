@@ -88,6 +88,14 @@ Decision-model usage is separate from execution usage. The console does not
 estimate charges or treat a completed request as proof of routing accuracy or
 cost savings.
 
+Open **用量分析** (Usage analytics) to compare today, the last 7 days, or the
+last 30 days in local time. It shows tasks by account, the actual regular vs.
+primary split, decision time and tokens, and individual paid API attempts.
+Tool calls and retries do not create additional tasks. The reset table uses
+the last valid balance observed within an hour before each reset. No extra
+polling is triggered. Earlier receipts remain visible without guessed group
+or billing information. See [counting rules](docs/local-console.md#用量分析).
+
 ## How routing works
 
 In model-based routing, qpool sends the current task and visible text context to

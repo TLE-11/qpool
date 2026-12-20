@@ -106,6 +106,10 @@ class DecisionTests(unittest.TestCase):
         self.probability=.1;self.request(body)
         self.assertEqual(1,len(self.judge_calls));self.assertEqual(2,len(self.requests))
         rows=self.native.status()['sessions'];self.assertEqual(rows[0]['decision_id'],rows[1]['decision_id'])
+        report = self.console.analytics(1)
+        totals, decisions = report['totals'], report['decisions']
+        self.assertEqual((2, 1, 1), (totals['requests'], totals['tasks'], totals['regular']))
+        self.assertEqual((1, 101, 23), (decisions['count'], decisions['input_tokens'], decisions['output_tokens']))
 
     def test_new_turn_same_text_gets_a_new_judgment(self):
         body=self.body();self.request(body);self.probability=.1
@@ -113,6 +117,26 @@ class DecisionTests(unittest.TestCase):
         self.request(body)
         self.assertEqual(2,len(self.judge_calls))
         self.assertEqual(['gpt-test-small','gpt-test-large'],[r[1]['model'] for r in self.requests])
+        report = self.console.analytics(1)
+        account = next(a for a in report['accounts'] if a['account_id'] == self.aid)
+        self.assertEqual((2, 2), (account['tasks'], account['requests']))
+        self.assertEqual((1, 1), (report['totals']['regular'], report['totals']['primary']))
+
+    def test_analytics_counts_dispatched_group_when_regular_model_is_unavailable(self):
+        # Keep the judge available while the regular execution channel disappears.
+        route = self.native.save_route(dict(self.route, decision=dict(self.decision, channel_id=self.large)))
+        self.native.enable(route['id'])
+        path = profiles.config_path()
+        config = json.loads(path.read_text())
+        next(c for c in config['channels'] if c['id'] == self.small)['available'] = False
+        path.write_text(json.dumps(config))
+        self.assertEqual(200, self.request(self.body())[0])
+        self.assertEqual('regular', self.native.status()['decisions'][0]['group'])
+        self.assertEqual('gpt-test-large', self.requests[0][1]['model'])
+        report = self.console.analytics(1)
+        totals = report['totals']
+        self.assertEqual((1, 0, 1), (totals['tasks'], totals['regular'], totals['primary']))
+        self.assertEqual((1, 0), (totals['promoted'], report['decisions']['fallback']))
 
     def test_invalid_answer_falls_back_and_reports_consumed_usage(self):
         self.invalid=True;self.request(self.body())

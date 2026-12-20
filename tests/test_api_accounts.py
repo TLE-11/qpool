@@ -69,6 +69,7 @@ class APIAccountTests(unittest.TestCase):
         self.assertEqual(before, self.readings.call_count)
         self.assertEqual('Bearer '+KEY, self.requests[0][2]['Authorization'])
         self.assertEqual('Test API', self.native.status()['sessions'][0]['account'])
+        self.assertEqual('本轮候选中只有付费 API', self.console.analytics(1)['paid'][0]['account_policy'])
 
     def test_subscription_is_preferred_to_api_when_both_selected(self):
         aid = self.connect_api()

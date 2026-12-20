@@ -122,10 +122,14 @@ def check_paid_fallback(config, db_path, route, group, channel):
             conn.execute('BEGIN')
             # BEGIN is deferred. Pin the snapshot before taking the clock reading.
             conn.execute('SELECT 1 FROM quota_pools LIMIT 1').fetchone()
-            selected, error, _ = choose(config, conn, route, group, snapshot_time=ledger.now_utc())
+            selected, error, options = choose(config, conn, route, group, snapshot_time=ledger.now_utc())
     except (sqlite3.Error, ledger.LedgerError) as exc:
         raise CollectorError('无法确认订阅额度，未转入付费 API') from exc
     if (not selected or config['accounts'][selected['account_id']]['agent'] != 'openai_api'
             or dict(selected, available=selected.get('available', True)) !=
             dict(channel, available=channel.get('available', True))):
         raise CollectorError(error or '订阅额度或路由已变化，未转入付费 API，请重新提问')
+    # Reuse the final check. The route or the balances may change after dispatch.
+    reasons = dict.fromkeys(o['reason'] for o in options
+                            if config['accounts'][o['account_id']]['agent'] != 'openai_api')
+    return '订阅不可用（' + '、'.join(reasons) + '）' if reasons else '本轮候选中只有付费 API'
