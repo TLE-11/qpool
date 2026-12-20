@@ -228,8 +228,10 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
              unit: str = "tokens", now: Optional[datetime] = None) -> Dict[str, Any]:
     now = now or ledger.now_utc()
     reasons, blocked, unknown = [], False, False
+    depleted, expired = False, False
     if pool.get("expires_at") and ledger.parse_dt(pool["expires_at"]) <= now:
         blocked = True
+        expired = True
         reasons.append("pool expired")
     stored = db.conn.execute("SELECT * FROM quota_pools WHERE id=?", (pool["id"],)).fetchone()
     if not stored or any(stored[k] != pool[k] for k in ("agent", "account_id", "subject", "kind", "unit")):
@@ -253,6 +255,7 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
             continue
         if row["expires_at"] and ledger.parse_dt(row["expires_at"]) <= now:
             blocked = True
+            expired = True
             reasons.append(f"{window['key']}: expired")
             continue
         if row["source_kind"] == "snapshot":
@@ -274,6 +277,7 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
         value, percent = row["remaining"], row["used_percent"]
         if ((value is not None and value <= 0) or (percent is not None and percent >= 100)):
             blocked = True
+            depleted = True
             reasons.append(f"{window['key']}: depleted")
         elif value is None and percent is None:
             unknown = True
@@ -291,6 +295,7 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
     else:
         est = 0.0
     return {"state": state, "why": "; ".join(reasons) or "all applicable limits available",
+            "confirmed_depletion": depleted and not unknown and not expired,
             "next_reset": ledger.iso(next_reset) if next_reset else None,
             "remaining": min(remaining_values) if remaining_values and coverage_known else None,
             "coverage": "metered" if pool["kind"] == "payg" and not limits else

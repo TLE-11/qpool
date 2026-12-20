@@ -1,6 +1,7 @@
 """Exercise chat-local choices on both the HTTP and model-synchronizing desktop paths."""
 import copy
 import json
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -57,6 +58,121 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertEqual(plus, chat['account_id'])
         self.assertEqual([self.aid], chat['targets'])
         return body, {'source_account_id': plus, 'target_account_id': self.aid, 'confirm': True}, paid
+
+    def exhaust(self, aid, used=100):
+        with sqlite3.connect(self.native.db_path) as db:
+            self.assertGreater(db.execute('UPDATE quota_entries SET used_percent=? WHERE pool_id=?',
+                                          (used, aid + '-subscription')).rowcount, 0)
+
+    def automatic(self, controlled=False):
+        body, move, _ = self.subscriptions(controlled)
+        source = move['source_account_id']
+        self.native.save_route(dict(self.native.active, apply_to_active=True, auto_failover=True))
+        self.exhaust(source)
+        return body, source
+
+    def test_automatic_switch_sticks_until_next_depletion_and_keeps_history(self):
+        body, source = self.automatic()
+        self.assertEqual(502, self.request(body)[0])  # same-turn retry
+        body['input'].append({'type':'function_call_output', 'call_id':'a', 'output':'result'})
+        self.assertEqual(502, self.request(body)[0])
+        self.assertEqual(502, self.request(body, path='/switch/v1/responses/compact')[0])
+        self.assertEqual(source, self.chat()['account_id'])
+        second = self.new_turn(body, '实现算法')
+        self.send(second, self.aid)
+        self.assertEqual('gpt-test-small', self.requests[-1][1]['model'])
+        self.assertIn('自动切换', self.completed_receipts()[-1]['account_policy'])
+        self.native.bindings.clear()
+        self.exhaust(source, 10)
+        third = self.new_turn(second, '实现算法')
+        self.send(third, self.aid)
+        self.assertEqual('gpt-test-large', self.requests[-1][1]['model'])
+        self.exhaust(self.aid)
+        self.send(self.new_turn(third, '翻译 hello'), source)
+        self.assertEqual(source, self.chat()['account_id'])
+        self.assertEqual(4, len(self.requests))
+        self.assertEqual(self.config, (self.home / 'config.toml').read_bytes())
+
+    def test_auto_control_deferred_busy_recovery_and_no_replay(self):
+        _, source = self.automatic(controlled=True)
+        plan = self.controlled(self.prepare(text='实现并发算法'))
+        self.assertEqual('gpt-test-small', plan['model'])
+        self.assertEqual(502, self.request(plan, path='/switch/v1/responses/compact')[0])
+        self.assertEqual(source, self.chat()['account_id'])
+        with self.native.slots, self.native.slots, self.native.slots, self.native.slots:
+            self.assertEqual(429, self.request(plan)[0])
+        self.exhaust(source, 10)
+        self.assertEqual(502, self.request(plan)[0])
+        self.assertEqual(source, self.chat()['account_id'])
+        self.assertEqual(1, len(self.requests))
+        self.exhaust(source)
+        self.failure = True
+        self.assertEqual(429, self.request(plan)[0])
+        self.assertEqual(2, len(self.requests))
+        self.assertEqual(self.aid, self.chat()['account_id'])
+        self.failure = False
+        plan['input'].append({'type':'function_call_output', 'call_id':'a', 'output':'result'})
+        self.send(plan, self.aid)
+        self.assertIsNone(self.completed_receipts()[-1]['task_id'])
+
+    def test_upstream_limit_requires_fresh_evidence_on_next_question(self):
+        from dataclasses import replace
+        first, move, _ = self.subscriptions()
+        source = move['source_account_id']
+        self.native.save_route(dict(self.native.active, apply_to_active=True, auto_failover=True))
+        failed = self.new_turn(first, 'first failure')
+        self.failure = True
+        self.assertEqual(429, self.request(failed)[0])
+        self.assertEqual(2, len(self.requests))
+        self.assertEqual(source, self.chat()['account_id'])
+        # The first poll still reports remaining quota. Do not infer exhaustion.
+        again = self.new_turn(failed, 'still on source')
+        self.assertEqual(429, self.request(again)[0])
+        self.assertEqual('Bearer ' + source, self.requests[-1][2]['Authorization'])
+        self.assertEqual(3, len(self.requests))
+        self.failure = False
+        self.readings.return_value = [replace(self.readings.return_value[0], used_percent=100)]
+        self.send(self.new_turn(again, 'continue'), self.aid)
+        self.assertEqual(4, len(self.requests))
+
+    def test_auto_rechecks_both_accounts_after_adapter_wait(self):
+        body, source = self.automatic()
+        question = self.new_turn(body, '继续')
+        for account, used in [(source, 10), (self.aid, 100)]:
+            with patch.object(self.adapter_mock.return_value, 'ensure',
+                              side_effect=lambda: self.exhaust(account, used)):
+                self.assertEqual(502, self.request(question)[0])
+            self.assertEqual(source, self.chat()['account_id'])
+            self.assertEqual(1, len(self.requests))
+            with self.native.receipts() as db:
+                pin = db.execute('SELECT turn FROM desktop_turns WHERE session=?', (self.sid,)).fetchone()
+                self.assertEqual(body['client_metadata']['turn_id'], pin['turn'])
+            self.exhaust(account, 100 if account == source else 10)
+        self.send(question, self.aid)
+
+    def test_auto_does_not_override_pending_manual_move(self):
+        _, source = self.automatic(controlled=True)
+        delayed = self.controlled(self.prepare())
+        self.post('migrate', target_account_id=self.aid, confirm=True)
+        self.assertEqual(502, self.request(delayed)[0])
+        self.assertEqual(source, self.chat()['account_id'])
+        self.assertEqual(self.aid, self.chat()['pending'])
+        self.send(self.controlled(self.prepare()), self.aid)
+        self.assertNotIn('自动切换', self.completed_receipts()[-1]['account_policy'])
+
+    def test_auto_no_paid_fallback_or_move_after_publication(self):
+        _, source = self.automatic(controlled=True)
+        delayed = self.controlled(self.prepare())
+        self.exhaust(self.aid)
+        self.assertEqual(502, self.request(delayed)[0])
+        self.assertEqual(502, self.request(self.new_turn(delayed, 'next'))[0])
+        self.exhaust(self.aid, 10)
+        self.native.save_route(dict(self.native.active, apply_to_active=True, auto_failover=False))
+        self.assertNotIn('auto_failover', self.native.active)
+        self.assertEqual(502, self.request(delayed)[0])
+        self.assertEqual(502, self.request(self.new_turn(delayed, 'next'))[0])
+        self.assertEqual(source, self.chat()['account_id'])
+        self.assertEqual(1, len(self.requests))
 
     def test_per_chat_mode_is_shared_by_both_entries_and_other_chats_follow_default(self):
         first = self.body()
@@ -277,6 +393,33 @@ class ChatRoutingTests(unittest.TestCase):
         replacement = self.controlled(self.prepare(text='实现算法'))
         self.send(replacement, 'private-adapter-key')
         self.assertEqual('gpt-test-large', self.chat()['model'])
+
+    def test_first_desktop_turn_after_legacy_upgrade_can_change_subscription(self):
+        other, _ = self.subscription_priority_fixture()
+        self.native.save_route(dict(self.native.active, auto_failover=True, apply_to_active=True))
+        body = hot.HotSwitchTests.upgrade_legacy_chat(self)
+        self.native.bindings.clear()
+        self.exhaust(self.aid)
+        self.assertEqual(200, self.request(self.new_turn(body, 'next question'))[0])
+        self.assertEqual(other, self.chat()['account_id'])
+        self.assertIn('自动切换', self.completed_receipts()[-1]['account_policy'])
+
+    def test_old_control_binding_cannot_fail_over_on_same_turn_retry(self):
+        body, source = self.automatic(controlled=True)
+        token = json.loads(body['client_metadata'].pop('x-codex-turn-metadata'))['qpool_control_plan']
+        with self.native.receipts() as db:
+            binding = json.loads(db.execute('SELECT binding FROM session_bindings').fetchone()[0])
+            binding.pop('control_token')
+            binding['turn'] = token
+            db.execute('UPDATE session_bindings SET binding=?', (json.dumps(binding),))
+        self.native.bindings.clear()
+        self.assertEqual(502, self.request(body)[0])
+        replanned = self.controlled(self.prepare())
+        replanned['client_metadata']['turn_id'] = body['client_metadata']['turn_id']
+        self.assertEqual(502, self.request(replanned)[0])
+        self.assertEqual(source, self.chat()['account_id'])
+        self.assertEqual(1, len(self.requests))
+        self.send(self.new_turn(body, 'next question'), self.aid)
 
     def test_old_token_only_binding_can_still_resolve_unmarked_callbacks(self):
         body, move, _ = self.subscriptions(controlled=True)

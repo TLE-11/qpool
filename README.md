@@ -20,7 +20,7 @@ regular or primary group. Manage accounts, model catalogs, and quota windows in
 one local console, then see which account and model handled each request.
 
 New turns can select a different model; tool continuations and compaction keep
-the current turn's selection. The account stays fixed within a session. Paid
+the current turn's selection. The account stays fixed by default. Paid
 API use requires explicit permission in the routing plan.
 
 ## Why qpool
@@ -115,7 +115,15 @@ needs confirmation, the request stops without binding the chat to the API.
 Preview a new chat with local quota snapshots before saving. The preview makes
 no model calls. Applying edits to the active route preserves the current turn,
 including tool calls and compaction. Retry after any active request finishes.
-New rules apply to the next turn, keeping the chat's bound account.
+New rules apply to the next turn. Changing priority preserves existing bindings.
+
+For two Pro accounts, select the same models on both subscriptions and include
+both accounts in the primary group. **额度耗尽时自动切换订阅账号** is off by
+default. Enabling it authorizes sending chat history to another selected
+subscription on this route. After confirmed exhaustion, the next new question
+uses the original model on an eligible subscription. The chat stays there
+when the first account recovers. Unknown quota cannot trigger this switch.
+Automatic switching never transfers an existing chat to a paid API.
 
 In **会话与用量 → 管理聊天**, a connected desktop chat can follow the global
 mode or use native or qpool routing independently. You can also explicitly

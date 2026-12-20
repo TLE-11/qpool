@@ -208,7 +208,13 @@ def select_mode(native, session, body, subject, compact=False, headers=None):
         mode = chat_routing.effective_mode(db, session, state)
         if mode == 'qpool' and (not native.grant or not native.active):
             raise CollectorError('qpool 路由已停用；可以切到原生模式继续')
-        if db.execute("SELECT 1 FROM legacy_migrations WHERE session=? AND state='pending'", (session,)).fetchone():
+        # Keep the last real turn until dispatch, including the first switch
+        # request for an existing legacy chat (which has no desktop pin yet).
+        automatic = (mode == 'qpool' and native.active.get('auto_failover') is True
+                     and (previous or db.execute('SELECT 1 FROM legacy_bindings WHERE session=?',
+                                                 (session,)).fetchone()))
+        if automatic or db.execute("SELECT 1 FROM legacy_migrations WHERE session=? AND state='pending'",
+                                   (session,)).fetchone():
             require_new_question(body)
             if mode == 'qpool':
                 # Pin a migration together with gateway admission. A rejected

@@ -519,6 +519,9 @@ class Native:
     def parse_route(data, config):
         if not isinstance(data, dict) or not isinstance(data.get('name'), str):
             raise CollectorError('请填写路由名称')
+        failover = data.get('auto_failover', False)
+        if type(failover) is not bool:
+            raise CollectorError('请选择是否允许额度耗尽后自动切换订阅')
         strategy = data.get('account_strategy', 'ordered')
         if strategy not in ('ordered', 'earliest_reset'):
             raise CollectorError('请选择有效的账号顺序')
@@ -559,6 +562,12 @@ class Native:
         if decision_settings is not None:
             route['decision'] = decision_settings
         # Omit the default to preserve fingerprints of existing routes and bindings.
+        if failover:
+            subscriptions = {aid for aid in candidates.primary_accounts(config, route)
+                             if config['accounts'][aid]['agent'] == 'codex'}
+            if len(subscriptions) < 2:
+                raise CollectorError('自动切换需要在主力组中选择至少两个订阅账号')
+            route['auto_failover'] = True
         if strategy != 'ordered':
             route['account_strategy'] = strategy
         return route
@@ -974,6 +983,44 @@ class Native:
         if legacy.rowcount + current.rowcount != 1:
             raise CollectorError('未找到唯一的会话绑定，未切换账号')
 
+    def commit_failover(self, conn, sid, route, moved, intent, legacy_account):
+        """Publish the change in the same transaction as the first execution receipt."""
+        revision = digest(json.dumps(route, sort_keys=True))
+        saved = conn.execute('SELECT * FROM legacy_bindings WHERE session=?', (sid,)).fetchone()
+        if not saved:
+            saved = conn.execute('SELECT * FROM session_bindings WHERE session=?', (sid,)).fetchone()
+        prior = conn.execute('SELECT * FROM legacy_migrations WHERE session=?', (sid,)).fetchone()
+        if (not saved or not saved['binding'] or saved['route'] != (route['id'] if legacy_account else revision)
+                or ('account' in saved.keys() and saved['account'] != legacy_account)
+                or (prior and (prior['state'] != 'selected' or prior['route'] != revision))):
+            raise CollectorError('会话绑定或手动切换计划已变化，未自动切换')
+        previous = json.loads(saved['binding'])
+        source = previous['channel']['account_id']
+        # Older control bindings stored a plan token instead of the actual
+        # turn UUID. Even a retry without its token must not move the chat.
+        pin = conn.execute('SELECT turn FROM desktop_turns WHERE session=?', (sid,)).fetchone()
+        if pin and pin['turn'] == moved['turn']:
+            raise CollectorError('同一轮请求不能自动切换订阅')
+        if (digest(json.dumps(previous, sort_keys=True)) != intent['source']
+                or previous['turn'] == moved['turn'] or (prior and prior['target'] != source)):
+            raise CollectorError('会话已更新，未自动切换，请重新提问')
+        config = profiles.load()
+        target = moved['channel']
+        profiles.credentials(config['accounts'][source], codex)
+        profiles.credentials(config['accounts'][target['account_id']], codex)
+        with closing(sqlite3.connect(self.db_path.resolve().as_uri() + '?mode=ro', uri=True)) as quota:
+            quota.row_factory = sqlite3.Row
+            quota.execute('BEGIN')
+            quota.execute('SELECT 1 FROM quota_pools LIMIT 1').fetchone()
+            selected = candidates.failover_target(config, quota, route, previous['channel'],
+                                                  intent['group'], snapshot_time=ledger.now_utc())
+        if selected != target or self.active != route:
+            raise CollectorError('订阅额度或可用模型已变化，未自动切换，请重新提问')
+        conn.execute('INSERT OR REPLACE INTO legacy_migrations VALUES (?,?,?,?,?,?,?,?)',
+                     (sid, legacy_account or source, target['account_id'], revision, saved['binding'],
+                      previous['user_count'], 'selected', time.time()))
+        self.write_binding(conn, route, sid, moved, legacy_account)
+
     @staticmethod
     def migration_channel(config, route, target, model):
         if target not in candidates.primary_accounts(config, route):
@@ -1184,12 +1231,44 @@ class Native:
                 group, why = self.local_group(text)
             config = profiles.load()
             bound = binding['channel']['account_id'] if binding else execution_account
+            may_switch = (binding and route.get('auto_failover') is True
+                          and config['accounts'].get(bound, {}).get('agent') == 'codex'
+                          and not (migration and migration['state'] == 'pending')
+                          and not continuation and tail and tail.get('role') == 'user'
+                          and tail.get('type') in (None, 'message') and turn != binding['turn']
+                          and type(binding.get('user_count')) is int
+                          and (protocol_turn or len(users) > binding['user_count'])
+                          and (not manual or requested == binding['channel']['model']))
+            if may_switch:
+                # Even a fresh snapshot may predate a 429 or interrupted stream.
+                # Failure prompts a poll, never a replay or proof of exhaustion.
+                with self.receipts() as conn:
+                    last = conn.execute('''SELECT status FROM requests WHERE session=? AND account_id=?
+                                           AND COALESCE(entry_mode,'qpool')!='native'
+                                           ORDER BY rowid DESC LIMIT 1''', (sid, bound)).fetchone()
+                if last and last['status'] in ('failed', 'interrupted'):
+                    self.refresh(bound)
             db = Database(self.db_path)
             try:
                 selected, error, _ = candidates.choose(
                     config, db, route, group,
                     bound_account=bound, live=True,
                     manual_model=requested if manual else None, refresh=self.refresh)
+                if not selected and may_switch:
+                    scope = 'manual' if manual else group
+                    target = candidates.failover_target(config, db, route, binding['channel'], scope,
+                                                        refresh=self.refresh)
+                    if target:
+                        profiles.credentials(config['accounts'][bound], codex)
+                        self.validate_migration_target(target, check_adapter=False)
+                        # A prepared plan may never run. Keep the move provisional
+                        # until the gateway admits the first generation request.
+                        return dict(turn=turn, user_count=len(users), channel=target, route=route['name'],
+                                    task_id=secrets.token_hex(12), model_group='retained', requested_group=None,
+                                    decision='订阅额度已耗尽，自动切换账号并沿用原模型',
+                                    decision_id=judgment['id'] if judgment else None,
+                                    auto_move={'source': digest(json.dumps(binding, sort_keys=True)),
+                                               'group': scope}), sid
             finally:
                 db.close()
             if selected is None:
