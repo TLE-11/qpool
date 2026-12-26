@@ -32,6 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="resource", required=True)
     web = sub.add_parser("web", help="start the local qpool control panel")
     web.add_argument("--port", type=int, default=8765)
+    doctor = sub.add_parser("doctor", help="只读检查本地网关、桌面接入和版本")
+    doctor.add_argument("--port", type=int, help="检查指定的本机端口，默认使用桌面接入端口或 8765")
     quota = sub.add_parser("quota", help="quota ledger operations")
     qsub = quota.add_subparsers(dest="action", required=True)
 
@@ -677,6 +679,12 @@ def cmd_quota_daemon(db: Database, args: argparse.Namespace) -> None:
 
 def main(argv: Any = None) -> None:
     args = build_parser().parse_args(argv)
+    if args.resource == "doctor":
+        from .doctor import report
+        if args.port is not None and not 1 <= args.port <= 65535:
+            sys.exit("端口须在 1 到 65535 之间")
+        print(report(args.port))
+        return
     if args.resource == "web":
         from .web import serve
         try:

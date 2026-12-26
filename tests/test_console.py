@@ -210,6 +210,30 @@ class ConsoleTests(Fixture):
             time.sleep(.03)
         self.fail('task did not finish')
 
+    def test_doctor_uses_running_route_and_startup_build_without_state_or_credentials(self):
+        from qp import desktop, doctor
+        native = self.console.native
+        native.active = {'name': 'private route', 'auto_failover': True}
+        native.grant = 'private token'
+        self.server.build = {'code': 'a' * 16}
+        with patch.object(self.console, 'snapshot', side_effect=AssertionError), \
+                patch('qp.profiles.credentials', side_effect=AssertionError):
+            live = desktop.health(native.root, native.port)
+            self.assertTrue(live['active'])
+            self.assertNotIn('private', json.dumps(live))
+            output = doctor.report(native.port)
+            self.assertIn('与命令行版本不一致', output)
+            self.assertIn('已开启', output)
+            native.active.pop('auto_failover')
+            self.assertIn('未开启', doctor.report(native.port))
+            native.grant = None
+            self.assertIn('未启用', doctor.report(native.port))
+            with patch.dict(os.environ, QPOOL_DB=str(self.root / 'other.db')):
+                self.assertIn('路径不一致', doctor.report(native.port))
+            with patch.dict(os.environ, QPOOL_CONFIG=str(self.root / 'other/pools.json')):
+                self.assertIn('其他配置', doctor.report(native.port))
+            self.assertFalse((self.root / 'other.db').exists())
+
     def test_browser_flow_exact_model_and_durable_history(self):
         preview=self.preview()
         status,run=self.request('/api/run',{'preview_id':preview['id']});self.assertEqual(200,status)

@@ -54,6 +54,14 @@ def runtime_id(root):
     return hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:24]
 
 
+def config_matches(state, doc):
+    builtin = state.get('transport') == 'builtin-openai' or state.get('hot_switch')
+    providers = doc.get('model_providers', {})
+    return (all(doc.get(k) == v for k, v in state['managed'].items() if k != 'model_reasoning_effort')
+            and (not providers.get('openai') if builtin else
+                 providers.get(state.get('provider_id', 'qpool')) == state['provider']))
+
+
 def status(native):
     state = read_state(native.root)
     result = {'connected': False, 'can_restore': bool(state),
@@ -75,10 +83,7 @@ def status(native):
         result['needs_upgrade'] = not state.get('hot_switch') and (not builtin or not state.get('legacy_enabled'))
         try:
             _, doc = read_config(Path(state['config_path']))
-            result['connected'] = (all(doc.get(k) == v for k, v in state['managed'].items()
-                                       if k != 'model_reasoning_effort') and
-                                   (not doc.get('model_providers', {}).get('openai') if (builtin or state.get('hot_switch')) else
-                                    doc.get('model_providers', {}).get(state.get('provider_id', 'qpool')) == state['provider']))
+            result['connected'] = config_matches(state, doc)
             if not result['connected']:
                 result['error'] = 'Codex 配置已变化，当前未完整使用 qpool 设置'
         except (OSError, ValueError, CollectorError):
@@ -406,18 +411,23 @@ def startup_path(root):
     return Path.home() / 'Library' / 'LaunchAgents' / (label + '.plist'), label
 
 
+def startup_files(root, state, label):
+    helper = root / 'desktop-service.py'
+    script = ('import sys\nsys.path.insert(0, ' + repr(state['code_root']) + ')\n' +
+              'from qp.desktop import maintain\nmaintain(' + repr(str(root)) + ')\n')
+    definition = {'Label': label, 'ProgramArguments': [state['python'], str(helper)],
+                  'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 10,
+                  'WorkingDirectory': state['code_root']}
+    return script, plistlib.dumps(definition).decode()
+
+
 def install_startup(root, state):
     """A user LaunchAgent replaces command auth, which disables ChatGPT account UI."""
     from .native import atomic
     root = Path(root)
-    helper = root / 'desktop-service.py'
-    atomic(helper, 'import sys\nsys.path.insert(0, ' + repr(state['code_root']) + ')\n' +
-           'from qp.desktop import maintain\nmaintain(' + repr(str(root)) + ')\n')
     path, label = startup_path(root)
-    definition = {'Label': label, 'ProgramArguments': [state['python'], str(helper)],
-                  'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 10,
-                  'WorkingDirectory': state['code_root']}
-    rendered = plistlib.dumps(definition).decode()
+    script, rendered = startup_files(root, state, label)
+    atomic(root / 'desktop-service.py', script)
     if path.is_symlink() or (path.exists() and path.read_text() != rendered):
         raise CollectorError('qpool 自动启动文件已在外部修改，未覆盖')
     path.parent.mkdir(parents=True, exist_ok=True)

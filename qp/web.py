@@ -9,7 +9,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import analytics, candidates, ledger, pools, profiles, routing, desktop, chat_routing
+from . import analytics, candidates, ledger, pools, profiles, routing, desktop, chat_routing, doctor
 from .native import Native
 from .collectors.base import CollectorError
 from .db import Database, default_db_path
@@ -140,6 +140,9 @@ class Server(ThreadingHTTPServer):
         if address[0] != "127.0.0.1":
             raise ValueError("qpool console only binds to 127.0.0.1")
         self.console = console
+        # Pin startup identity. Updating files on disk does not upgrade this process.
+        self.build = doctor.build_info()
+        self.configuration = doctor.configuration_id(console.native.db_path)
         super().__init__(address, Handler)
         console.native.port = self.server_address[1]
         desktop.resume(console.native)
@@ -200,7 +203,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, self.server.console.analytics(int(days), query.get('before', [None])[0]))
             elif path == "/api/desktop/health":
                 native = self.server.console.native
-                self.respond(200, {'runtime': desktop.runtime_id(native.root), 'active': bool(native.active and native.grant)})
+                route = native.active if native.grant else None
+                self.respond(200, {'runtime': desktop.runtime_id(native.root), 'active': bool(route),
+                                   'build': self.server.build, 'configuration': self.server.configuration,
+                                   'auto_failover': route.get('auto_failover') is True if route else None})
             elif path == "/api/tasks":
                 self.respond(200, self.server.console.manager.list())
             elif path.startswith("/api/tasks/"):
