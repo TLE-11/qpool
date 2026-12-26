@@ -166,13 +166,30 @@ function bindingLabel(chat){
   return [accountLabel(chat.account_id),chat.model,note].filter(Boolean).join(' · ');
 }
 
-function historyEntry({at,kind,source,target,model,status,reason,action}){
+function requestResult(kind,status){
+  if(kind==='retry'&&status==='completed')return '重试成功';
+  const name={first:'首次请求',retry:'重试',tool:'工具续接请求',continuation:'续接请求'}[kind]||'请求';
+  const result={running:'进行中',completed:'已完成',failed:'失败',interrupted:'结果未确认'};
+  return name+(result[status]||'状态未知');
+}
+
+function turnDetails(at,firstStatus,followups,more){
+  const first=requestResult('first',firstStatus);
+  const row=(time,label)=>add(el('li'),el('span',date(time,true)),el('span',label));
+  const list=add(el('ol'),row(at,first));
+  if(more)list.append(el('li','已省略中间的部分请求'));
+  for(const step of followups)list.append(row(step.at,requestResult(step.kind,step.status)));
+  return add(el('details',null,'turn-requests'),el('summary',first+' · 查看同轮明细'),list);
+}
+
+function historyEntry({at,kind,source,target,model,status,reason,action,first_status,followups,more_followups}){
   const head=el('div',null,'history-head');
   const from=source&&accountLabel(source),to=target&&accountLabel(target);
   const method={auto:'自动',manual:'手动'}[kind];
+  const latest=status!=='rejected'&&followups?.at(-1);
   let account=to;
   if(status==='rejected'){
-    head.append(badge((method||'')+'切换未生效','warn'));
+    head.append(badge((method||'')+'切换未生效 · 请求未发出','warn'));
     account=[from&&'原账号 '+from,to&&'候选 '+to].filter(Boolean).join(' · ');
   }else{
     if(method){
@@ -180,11 +197,13 @@ function historyEntry({at,kind,source,target,model,status,reason,action}){
       account=(from?from+' → ':'切换至 ')+(to||'账号未记录');
     }
     const labels={running:'请求中',completed:'已完成',failed:'生成失败',interrupted:'结果未确认'};
-    head.append(badge(labels[status]||'未知',status==='completed'?'good':status==='failed'?'bad':''));
+    const label=latest?requestResult(latest.kind,status):labels[status]||'未知';
+    head.append(badge(label,status==='completed'?'good':status==='failed'?'bad':''));
   }
-  head.append(el('span',date(at,true)));
+  head.append(el('span',latest?'始于 '+date(at,true):date(at,true)));
   return add(el('article'),head,el('strong',account||'账号未记录'),
-    model&&el('div',model,'hint'),reason&&el('p',reason),action&&el('p',action,'hint'));
+    model&&el('div',model,'hint'),reason&&el('p',reason),action&&el('p',action,'hint'),
+    latest&&turnDetails(at,first_status,followups,more_followups));
 }
 
 function renderChatHistory(history){

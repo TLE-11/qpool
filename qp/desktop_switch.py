@@ -174,9 +174,7 @@ def require_new_question(body):
     items = body.get('input')
     if not isinstance(items, list):
         raise CollectorError('需要 Codex 消息列表')
-    tail = next((i for i in reversed(items) if isinstance(i, dict)
-                 and i.get('role') not in ('developer', 'system')), {})
-    if tail.get('role') != 'user' or tail.get('type') not in (None, 'message'):
+    if chat_routing.input_kind(items) != 'user':
         raise CollectorError('无法确认新的用户提问，未切换账号')
 
 
@@ -260,7 +258,7 @@ def handle(handler, path):
                 from . import gateway
                 return gateway.handle(handler, path.replace(PREFIX, '/v1', 1),
                     switch_body=dict(body, model='qpool-auto'), switch_model=model,
-                    switch_plan=plan, switch_legacy_account=old_account)
+                    switch_plan=plan, switch_compact=plan['compact'], switch_legacy_account=old_account)
             # Approval calls are owned by the native login and must never enter
             # automatic model/account selection or overwrite the user's turn pin.
             if body.get('model') == 'codex-auto-review':

@@ -300,7 +300,7 @@ def resolve(native, body, headers, session, subject, compact=False):
     if metadata.get('x-codex-turn-metadata'):
         detail.pop(METADATA_KEY, None)
         body['client_metadata'] = dict(metadata, **{'x-codex-turn-metadata': json.dumps(detail)})
-    return dict(execution, session=session, route_pinned=pinned, start=start,
+    return dict(execution, session=session, route_pinned=pinned, start=start, compact=compact,
                 first_binding=first_binding and execution is plan,
                 bind_first_compact=compact and first_binding and execution is plan)
 

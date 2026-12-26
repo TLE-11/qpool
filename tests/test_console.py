@@ -287,6 +287,7 @@ class ConsoleTests(Fixture):
                 with native.receipts() as db:
                     db.execute("INSERT INTO legacy_migrations VALUES ('chat','a','b','route','{}',1,'selected',2)")
                     self.assertEqual([], switch_history.recent(db, 'chat'))
+                    self.assertIsNone(db.execute("SELECT followup_of FROM requests WHERE id='old'").fetchone()[0])
                     for table, column in [('requests', 'started'), ('decisions', 'created')]:
                         query = f'SELECT * FROM {table} ORDER BY {column} DESC LIMIT 100'
                         plan = [r['detail'] for r in db.execute('EXPLAIN QUERY PLAN ' + query)]
@@ -298,6 +299,27 @@ class ConsoleTests(Fixture):
                 self.assertIsNone(old.get('migration'))
             finally:
                 native.close()
+
+    def test_recent_history_only_uses_linked_requests_in_dispatch_order(self):
+        with self.console.native.receipts() as db:
+            # An older unlinked success cannot settle the failed request.
+            db.executemany('''INSERT INTO requests(id,session,account_id,model,started,status,task_id)
+                              VALUES (?,'chat','A','m',?,?,?)''',
+                           [('first', 1, 'failed', 'task'), ('unlinked', 2, 'completed', None)])
+            event, = switch_history.recent(db, 'chat')
+            self.assertEqual('failed', event['status'])
+            self.assertNotIn('followups', event)
+            # Simulate a clock adjustment and an unrelated session. Only the last
+            # four dispatches within this chat belong in the compact view.
+            db.executemany('''INSERT INTO requests(id,session,account_id,model,started,status,followup_of,followup_kind)
+                              VALUES (?,?,'A','m',?,?,'first','tool')''',
+                           [(str(i), 'chat', 10-i, 'completed' if i < 5 else 'running') for i in range(6)]
+                           + [('other', 'other', 11, 'failed')])
+            event, = switch_history.recent(db, 'chat')
+            self.assertEqual(('failed', 'running', True),
+                             (event['first_status'], event['status'], event['more_followups']))
+            self.assertEqual([8, 7, 6, 5], [r['at'] for r in event['followups']])
+            self.assertNotIn('request_id', event)
 
     def test_analytics_uses_local_dates_and_full_history_without_triggering_sync(self):
         midnight = datetime(2026, 5, 8)

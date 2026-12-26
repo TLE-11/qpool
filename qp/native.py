@@ -239,7 +239,8 @@ class Native:
                output_tokens INTEGER, error TEXT, actual_model TEXT)''')
             columns = {r['name'] for r in conn.execute('PRAGMA table_info(requests)')}
             for name in ('model', 'decision_id', 'entry_mode', 'account_id', 'account_policy',
-                         'account_agent', 'task_id', 'model_group', 'requested_group'):
+                         'account_agent', 'task_id', 'model_group', 'requested_group',
+                         'followup_of', 'followup_kind'):
                 if name not in columns:
                     conn.execute(f'ALTER TABLE requests ADD COLUMN {name} TEXT')
             conn.execute('CREATE TABLE IF NOT EXISTS account_notes (account_id TEXT PRIMARY KEY, note TEXT NOT NULL)')
@@ -272,6 +273,8 @@ class Native:
             conn.execute('CREATE INDEX IF NOT EXISTS requests_session ON requests(session)')
             conn.execute('CREATE INDEX IF NOT EXISTS requests_started ON requests(started DESC)')
             conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS requests_task ON requests(task_id) WHERE task_id IS NOT NULL')
+            conn.execute('CREATE INDEX IF NOT EXISTS requests_chat_tasks ON requests(session) WHERE task_id IS NOT NULL')
+            conn.execute('CREATE INDEX IF NOT EXISTS requests_followups ON requests(followup_of) WHERE followup_of IS NOT NULL')
             conn.execute("CREATE INDEX IF NOT EXISTS requests_paid ON requests(started DESC, id DESC) WHERE account_agent='openai_api'")
             conn.execute('CREATE INDEX IF NOT EXISTS decisions_created ON decisions(created DESC)')
             conn.execute('CREATE TABLE IF NOT EXISTS legacy_bindings (session TEXT PRIMARY KEY, account TEXT NOT NULL, route TEXT NOT NULL, binding TEXT)')
@@ -1081,13 +1084,8 @@ class Native:
             (c.get('image_url') or c.get('file_id')) for c in content))
         key = (self.grant, route['id'], sid)
         turn = protocol_turn or digest(str(len(users)) + ':' + (text if text else json.dumps(content, sort_keys=True)))
-        # Desktop may append tool catalogs or runtime instructions after tool
-        # output; those metadata messages do not start a new user turn.
-        tail = next((i for i in reversed(items) if isinstance(i, dict)
-                     and i.get('role') not in ('developer', 'system')), None)
-        continuation = compact or bool(not protocol_turn and tail and
-            (tail.get('type') in ('function_call_output', 'custom_tool_call_output',
-                                 'computer_call_output', 'tool_search_output') or tail.get('role') == 'tool'))
+        kind = chat_routing.input_kind(items)
+        continuation = compact or (not protocol_turn and kind == 'tool')
         with self.turn_lock(key):
             verified_legacy = False
             migration = None
@@ -1251,8 +1249,7 @@ class Native:
             may_switch = (binding and route.get('auto_failover') is True
                           and config['accounts'].get(bound, {}).get('agent') == 'codex'
                           and not (migration and migration['state'] == 'pending')
-                          and not continuation and tail and tail.get('role') == 'user'
-                          and tail.get('type') in (None, 'message') and turn != binding['turn']
+                          and not continuation and kind == 'user' and turn != binding['turn']
                           and type(binding.get('user_count')) is int
                           and (protocol_turn or len(users) > binding['user_count'])
                           and (not manual or requested == binding['channel']['model']))

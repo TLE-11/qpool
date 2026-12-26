@@ -235,6 +235,53 @@ class ChatRoutingTests(unittest.TestCase):
         plan['input'].append({'type':'function_call_output', 'call_id':'a', 'output':'result'})
         self.send(plan, self.aid)
         self.assertIsNone(self.completed_receipts()[-1]['task_id'])
+        event = self.post('failover', account_id=self.aid, model=plan['model'])['history'][0]
+        self.assertEqual('completed', event['status'])
+        self.assertEqual(('failed', 'tool'),
+                         (event['first_status'], event['followups'][0]['kind']))
+
+    def test_auto_retry_recovers_without_recounting_or_overwriting_the_first_attempt(self):
+        first, source = self.automatic()
+        first['input'].append({'type': 'reasoning', 'encrypted_content': 'opaque-history'})
+        question = self.new_turn(first, 'private question')
+        self.failure = True
+        self.assertEqual(429, self.request(question)[0])
+        self.assertEqual(self.aid, self.chat()['account_id'])
+        self.assertEqual(2, len(self.requests))
+        self.failure = False
+        self.native.bindings.clear()
+        self.send(question, self.aid)
+        rows = self.completed_receipts()
+        self.assertEqual(['completed', 'failed', 'completed'], [r['status'] for r in rows])
+        self.assertEqual([True, True, False], [bool(r['task_id']) for r in rows])
+        query = dict(account_id=self.aid, model='gpt-test-small')
+        history = self.post('failover', **query)['history']
+        self.assertEqual(['auto', 'request'], [e['kind'] for e in history])
+        event = history[0]
+        self.assertEqual('completed', event['status'])
+        self.assertEqual((source, self.aid, 'failed', ''),
+                         (event['source'], event['target'], event['first_status'], event['action']))
+        self.assertEqual([dict(kind='retry', status='completed', at=rows[-1]['started'])], event['followups'])
+        self.assertNotIn('opaque-history', json.dumps(history))
+        self.assertNotIn('private question', json.dumps(history))
+        self.assertNotIn('secret upstream detail', json.dumps(history))
+        self.assertEqual(3, len(self.requests))
+
+        # A later tool failure must not be hidden by the successful retry.
+        question['input'].extend([{'type': 'custom_tool_call_output', 'call_id': 'x', 'output': 'private tool'},
+                                  {'role': 'developer', 'content': 'catalog'}])
+        self.stream_error = 'response.failed'
+        self.send(question, self.aid)
+        self.completed_receipts()
+        self.stream_error = None
+        self.send(question, self.aid, path='/switch/v1/responses/compact')
+        self.completed_receipts()
+        event = self.post('failover', **query)['history'][0]
+        self.assertEqual('failed', event['status'])
+        self.assertEqual([('retry', 'completed'), ('tool', 'failed')],
+                         [(r['kind'], r['status']) for r in event['followups']])
+        self.assertNotIn('private tool', json.dumps(event))
+        self.assertEqual(5, len(self.requests))
 
     def test_upstream_limit_requires_fresh_evidence_on_next_question(self):
         from dataclasses import replace
@@ -588,6 +635,37 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertIsNone(self.chat()['pending'])
         self.failure = False
         self.send(body, self.aid)
+        self.completed_receipts()
+        event = self.post('failover', account_id=self.aid, model=body['model'])['history'][0]
+        self.assertEqual('completed', event['status'])
+        self.assertEqual(('manual', 'failed', 'retry'),
+                         (event['kind'], event['first_status'], event['followups'][0]['kind']))
+
+    def test_truncated_stream_and_compaction_do_not_confirm_a_result(self):
+        body, move, _ = self.subscriptions(controlled=True)
+        self.stream_error = 'response.in_progress'  # EOF without a terminal response
+        self.send(body, move['source_account_id'])
+        self.completed_receipts()
+        self.stream_error = None
+        compact = copy.deepcopy(body)
+        meta = compact['client_metadata']
+        key = 'x-codex-turn-metadata'
+        meta[key] = json.dumps(dict(json.loads(meta[key]), compaction={}))
+        self.send(compact, move['source_account_id'])
+        self.completed_receipts()
+        event = self.post('failover', account_id=move['source_account_id'], model=body['model'])['history'][0]
+        self.assertEqual('interrupted', event['status'])
+        self.assertEqual(('request', 'completed'),
+                         (event['kind'], event['first_status']))
+        self.assertEqual(['retry'], [r['kind'] for r in event['followups']])
+        self.assertIn('核对', event['action'])
+
+        # No HTTP response after sending is also indeterminate.
+        with patch('qp.gateway.openai_account.connection') as connection:
+            connection.return_value.getresponse.side_effect = TimeoutError()
+            self.assertEqual(502, self.request(body)[0])
+            connection.return_value.request.assert_called_once()
+        self.assertEqual('interrupted', self.completed_receipts()[-1]['status'])
 
     def test_both_precompactions_keep_source_accounts_before_switching(self):
         _, move, _ = self.subscriptions(controlled=True)
