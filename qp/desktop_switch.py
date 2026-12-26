@@ -25,8 +25,10 @@ def native_connection():
     return http.client.HTTPSConnection(OFFICIAL_HOST, timeout=180)
 
 
-def connect(native):
+def connect(native, switch_mode='qpool'):
     from .native import atomic, read_login
+    if switch_mode not in ('native', 'qpool'):
+        raise CollectorError('请选择原生或 qpool 模式')
     if not native.active or not native.grant:
         raise CollectorError('请先启用桌面使用的路由')
     if sys.platform != 'darwin':
@@ -57,7 +59,7 @@ def connect(native):
     rendered = desktop.parser().dumps(doc)
     desktop.parser().parse(rendered)
     from . import profiles
-    state = {'hot_switch': True, 'switch_mode': 'qpool', 'config_path': str(path),
+    state = {'hot_switch': True, 'switch_mode': switch_mode, 'config_path': str(path),
              'backup_path': str(backup), 'managed': managed, 'provider_id': 'openai', 'provider': {},
              'python': sys.executable, 'code_root': str(Path(__file__).resolve().parent.parent),
              'db_path': str(Path(native.db_path).resolve()), 'pool_config': str(profiles.config_path().resolve()),
@@ -254,7 +256,7 @@ def handle(handler, path):
                 model = plan['model']
                 if plan['mode'] == 'native':
                     return forward_native(handler, path.replace(PREFIX, '/backend-api/codex', 1),
-                                          dict(body, model=model), session, subject)
+                                          dict(body, model=model), session, subject, plan['compact'])
                 from . import gateway
                 return gateway.handle(handler, path.replace(PREFIX, '/v1', 1),
                     switch_body=dict(body, model='qpool-auto'), switch_model=model,
@@ -272,7 +274,7 @@ def handle(handler, path):
             body = dict(body, model=model if mode == 'native' else 'qpool-auto')
             if mode == 'native':
                 return forward_native(handler, path.replace(PREFIX, '/backend-api/codex', 1),
-                                      body, session, subject)
+                                      body, session, subject, compact)
             from . import gateway
             return gateway.handle(handler, path.replace(PREFIX, '/v1', 1), switch_body=body,
                                   switch_model=model, switch_turn=protocol_turn, switch_compact=compact,
@@ -303,7 +305,7 @@ def validate_target(native, body, client_model, target_model):
         raise CollectorError('路由模型不支持当前推理档位，请调整 Codex 推理档位后重试')
 
 
-def forward_native(handler, path, body, session, subject):
+def forward_native(handler, path, body, session, subject, compact):
     native = handler.server.console.native
     if not native.slots.acquire(blocking=False):
         return handler.respond(429, {'error': {'message': '当前已有 4 个请求运行'}})
@@ -329,6 +331,10 @@ def forward_native(handler, path, body, session, subject):
                 (receipt, session, 'Codex 原生直通', 'Codex 当前登录', body['model'],
                  '原生账号和模型；本地仅转发', 'running', started, 'native',
                  account_id, '原生直通：使用当前 Codex 登录账号'))
+        access = getattr(handler, 'access', None)
+        if (access is not None and not compact and body['model'] != 'codex-auto-review'
+                and chat_routing.input_kind(body.get('input')) == 'user'):
+            access.record('desktop', started, receipt)
         headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream',
                    'Accept-Encoding': 'identity', 'ChatGPT-Account-Id': subject,
                    'Authorization': handler.headers['Authorization']}
@@ -350,6 +356,7 @@ def forward_native(handler, path, body, session, subject):
         content_type = response.getheader('Content-Type') or (
             'text/event-stream' if body.get('stream') is True else 'application/json')
         if 'text/event-stream' in content_type:
+            outcome, error = 'interrupted', '原生流缺少结束事件，结果未确认，请核对本轮输出'
             handler.send_response(200)
             handler.send_header('Content-Type', 'text/event-stream')
             handler.send_header('Connection', 'close')
@@ -365,9 +372,9 @@ def forward_native(handler, path, body, session, subject):
                 total += len(line)
                 if len(line) > 2 * 1024 * 1024 or total > 32 * 1024 * 1024:
                     raise CollectorError('原生响应超过大小限制')
-                if line.startswith(b'data: '):
+                if line.startswith(b'data:'):
                     try:
-                        event = json.loads(line[6:])
+                        event = json.loads(line[5:])
                         if event.get('type') == 'response.completed':
                             result = event.get('response', {})
                             usage = result.get('usage') if isinstance(result.get('usage'), dict) else {}
@@ -395,8 +402,8 @@ def forward_native(handler, path, body, session, subject):
     except (CollectorError, OSError, ValueError, http.client.HTTPException):
         if not committed:
             handler.respond(502, {'error': {'message': error or '原生连接中断；未自动重试'}})
-        else:
-            outcome, error = 'failed', '原生连接中断；未自动重试'
+        elif outcome != 'failed':
+            outcome, error = 'interrupted', '原生连接中断，结果未确认，请核对本轮输出'
     finally:
         if upstream:
             upstream.close()

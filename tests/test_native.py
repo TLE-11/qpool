@@ -246,6 +246,7 @@ class NativeTests(unittest.TestCase):
         status,_=self.request(self.body(),token='native-oauth',headers={
             'X-Qpool-Desktop-Token':key,'ChatGPT-Account-Id':'native-account'})
         self.assertEqual(200,status)
+        self.assertEqual({'legacy'},set(self.native.status()['access']))
         headers={k.lower():v for k,v in self.requests[-1][2].items()}
         self.assertEqual('Bearer private-adapter-key',headers['authorization'])
         self.assertNotIn('x-qpool-desktop-token',headers)
@@ -284,7 +285,8 @@ class NativeTests(unittest.TestCase):
     def test_desktop_grant_survives_service_restart_but_explicit_disable_revokes(self):
         from qp import desktop
         desktop.connect(self.native)
-        self.assertEqual(200, self.request(self.body())[0])
+        self.assertEqual(200, self.request(self.body(), headers={'X-Qpool-Entry': 'cli'})[0])
+        self.assertIn('cli', self.native.status()['access'])
         self.native.save_route(dict(self.route))
         self.native.enable(self.route['id'])
         grant = self.native.grant
@@ -297,6 +299,7 @@ class NativeTests(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True); self.thread.start()
         self.assertEqual(grant, self.native.grant)
         self.assertEqual(self.route, self.native.active)
+        self.assertEqual({}, self.native.status()['access'])
         self.assertTrue(desktop.status(self.native)['connected'])
         # Recover the same account and allow a new turn after process restart.
         old_adapter=self.adapter_mock.return_value
@@ -368,11 +371,13 @@ class NativeTests(unittest.TestCase):
 
     def test_apply_active_route_keeps_grant_and_current_turn_then_uses_new_rule(self):
         self.assertEqual(200,self.request(self.body())[0])
+        self.assertIn('legacy',self.native.status()['access'])
         grant=self.native.grant
         with self.native.receipts() as conn:
             before=conn.execute('SELECT binding FROM session_bindings').fetchone()[0]
         updated=dict(self.route, mode='fixed', regular=[], apply_to_active=True)
         self.native.save_route(updated)
+        self.assertEqual({},self.native.status()['access'])
         self.assertEqual(grant,self.native.grant)
         with self.native.receipts() as conn:
             self.assertEqual(before,conn.execute('SELECT binding FROM session_bindings').fetchone()[0])
@@ -442,6 +447,74 @@ class NativeTests(unittest.TestCase):
         self.assertEqual('Bearer private-adapter-key',self.requests[0][2]['Authorization'])
         self.assertNotIn('X-Should-Not-Forward',self.requests[0][2])
         with self.native.receipts() as conn:self.assertEqual(1,conn.execute('SELECT count(*) FROM requests').fetchone()[0])
+
+    def test_trial_entry_marks_cli_without_changing_desktop_or_reusing_history(self):
+        import runpy
+        import tomlkit
+        self.assertEqual({}, self.native.status()['access'])
+        with patch('qp.native.shutil.which', return_value='/fake/codex'):
+            self.native.write_entry()
+        with patch('os.execve') as launch:
+            runpy.run_path(str(self.native.root / 'codex-qpool'))
+        binary, args, env = launch.call_args.args
+        self.assertEqual('/fake/codex', binary)
+        self.assertIn('--no-daemon', args)
+        option = next(a for a in args if a.startswith('model_providers.qpool='))
+        provider = tomlkit.parse(option)['model_providers']['qpool']
+        self.assertEqual('http://127.0.0.1:%s/v1' % self.native.port, provider['base_url'])
+        headers = dict(provider['http_headers'])
+        self.assertEqual({}, self.native.status()['access'])
+        self.assertEqual(401, self.request(self.body(), token='wrong', headers=headers)[0])
+        self.assertEqual({}, self.native.status()['access'])
+        self.assertEqual(200, self.request(self.body(), env[provider['env_key']], headers=headers)[0])
+        self.assertNotIn('X-Qpool-Entry', self.requests[-1][2])
+        receipt = self.native.status()['access']['cli']
+        self.assertEqual(('completed', 'qpool', self.aid, 'gpt-test-small'),
+                         tuple(receipt[k] for k in ('status', 'mode', 'account_id', 'actual_model')))
+        compact = dict(headers, **{'x-codex-turn-metadata': '{"compaction":{}}'})
+        self.assertEqual(200, self.request(self.body(), headers=compact)[0])
+        self.assertEqual(receipt, self.native.status()['access']['cli'])
+        self.assertFalse((self.home / 'config.toml').exists())
+        self.native.disable()
+        self.native.enable(self.route['id'])
+        self.assertTrue(self.native.status()['sessions'])
+        self.assertEqual({}, self.native.status()['access'])
+
+    def test_old_response_cannot_verify_a_new_activation(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class Held(self.upstream.RequestHandlerClass):
+            def end_headers(self):
+                super().end_headers()
+                entered.set()
+                release.wait(5)
+
+        self.upstream.RequestHandlerClass = Held
+        headers = {'X-Qpool-Entry': 'cli'}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(self.request, self.body(), headers=headers)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual('running', self.native.status()['access']['cli']['status'])
+                self.native.disable()
+                self.native.enable(self.route['id'])
+            finally:
+                release.set()
+            self.assertEqual(200, first.result()[0])
+        self.assertEqual({}, self.native.status()['access'])
+        self.failure = True
+        new_body = self.body('after activation')
+        self.assertEqual(429, self.request(new_body, headers=headers)[0])
+        until = time.monotonic() + 2
+        while self.native.status()['access']['cli']['status'] == 'running' and time.monotonic() < until:
+            time.sleep(.01)
+        self.assertEqual('failed', self.native.status()['access']['cli']['status'])
+        self.failure = False
+        self.assertEqual(200, self.request(new_body, headers=headers)[0])
+        until = time.monotonic() + 2
+        while self.native.status()['access']['cli']['status'] == 'running' and time.monotonic() < until:
+            time.sleep(.01)
+        self.assertEqual('completed', self.native.status()['access']['cli']['status'])
 
     def test_complex_task_selects_primary_and_tool_continuation_pins(self):
         body=self.body('实现并发安全的缓存');self.assertEqual(200,self.request(body)[0])

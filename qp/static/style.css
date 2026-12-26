@@ -108,3 +108,20 @@ progress{appearance:none;width:100%;height:5px;border:0;border-radius:6px;backgr
   .periods button{padding:8px 11px}
   #analytics .page-heading{margin-top:24px}
 }
+.agent-step .inline.actions{flex-wrap:wrap}
+.trial-launch{margin-top:8px}
+.trial-launch button,#copy-entry{flex-shrink:0}
+#entry-command{flex:1;min-width:180px;overflow-wrap:anywhere}
+#access-status{border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.access-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px 12px;padding:14px 16px;background:#fafbf9;font-size:13px;overflow-wrap:anywhere}
+.access-row+.access-row{border-top:1px solid var(--border)}
+.access-summary{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px}
+.access-execution,.access-row small{grid-column:1/-1;line-height:1.6}
+.desktop-setup{border-top:1px solid var(--border);padding-top:24px;margin-bottom:0}
+.desktop-setup p{overflow-wrap:anywhere}
+.desktop-setup small{font-weight:400;color:var(--muted);margin-left:6px}
+@media(max-width:650px){
+  .agent-header{padding:18px;flex-wrap:wrap;gap:10px}
+  .agent-header .badge{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+  .access-row{padding:12px}
+}

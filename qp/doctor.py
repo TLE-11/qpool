@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import warnings
 
 from . import desktop, profiles
@@ -78,7 +79,7 @@ def _gateway(root, port, cli):
     try:
         live = desktop.health(root, port)
     except ConnectionRefusedError:
-        return ['本地网关    未监听，请核对启动端口']
+        return [f'本地网关    未监听，核对配置和端口后可运行 qpool web --port {port}']
     except CollectorError:
         return ['本地网关    端口属于其他配置或服务不兼容，请核对端口']
     except (OSError, http.client.HTTPException, ValueError, AttributeError, RecursionError):
@@ -96,11 +97,16 @@ def _gateway(root, port, cli):
     version = _version(live.get('build'), cli)
     if 'configuration' not in live:
         version += '（仅核对了配置目录）'
-    return ['本地网关    已响应 · ' + version, '活动路由    ' + routing, '自动切换订阅  ' + failover]
+    lines = ['本地网关    已响应 · ' + version, '活动路由    ' + routing, '自动切换订阅  ' + failover]
+    if active is True:
+        lines.append('试用建议    在「Agent 接入」打开专用 CLI，新建聊天提问后查看接入结果。')
+    elif active is False:
+        lines.append('启用路由    在「Agent 接入」选择已保存的方案并启用。')
+    return lines
 
 
-def _read(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+def _read(path, limit=65536):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
         raise ValueError
     return path.read_text(encoding='utf-8')
 
@@ -176,13 +182,63 @@ def _control(root, cli):
     return _version(info, cli) if info else '代码路径失效或不可读'
 
 
+def _display(path):
+    try:
+        path = Path('~') / path.relative_to(Path.home().resolve())
+    except ValueError:
+        pass
+    return ''.join(c if c.isprintable() else '?' for c in str(path))
+
+
+def _setup(config, root):
+    """Inspect saved settings only. Never follow login references or open SQLite."""
+    lines = ['账号配置    ' + _display(config)]
+    try:
+        db = default_db_path().resolve()
+        lines.append('额度数据库  ' + _display(db) + ('（文件存在）' if db.is_file() else '（未找到文件）'))
+    except (OSError, RuntimeError, ValueError):
+        lines.append('额度数据库  无法确认，请检查 QPOOL_DB')
+    if 'QPOOL_CONFIG' in os.environ and not os.environ.get('QPOOL_DB'):
+        lines.append('路径提示    自定义账号配置仍使用默认额度库，请核对 QPOOL_DB。')
+    project = Path('.qpool/console/pools.json')
+    if project.is_file() and project.resolve() != config:
+        lines.append('路径提示    当前目录另有 .qpool/console/pools.json，未加载。请核对 QPOOL_CONFIG 和 QPOOL_DB。')
+    codex = shutil.which('codex')
+    adapter = shutil.which('CLIProxyAPI') or shutil.which('cliproxyapi')
+    lines.append('命令依赖    Codex CLI ' + ('已找到' if codex else '未找到，请检查 PATH')
+                 + ' · CLIProxyAPI ' + ('已找到' if adapter else '未找到（订阅账号需要，请检查 PATH）'))
+    try:
+        if config.exists():
+            raw = json.loads(_read(config, 8 * 1024 * 1024))
+            if not isinstance(raw, dict):
+                raise ValueError
+            accounts = profiles.load(raw)['accounts']
+        else:
+            accounts = {}
+        count = sum(a['agent'] in ('codex', 'openai_api') for a in accounts.values())
+        lines.append('接入账号    ' + (f'已配置 {count} 个，未检查登录和额度' if count else '尚未配置，请在「账号与模型」中接入'))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, CollectorError):
+        lines.append('接入账号    无法确认，请检查账号配置文件')
+    path = root / 'routes.json'
+    try:
+        routes = json.loads(_read(path, 8 * 1024 * 1024))['routes'] if path.exists() else []
+        if not isinstance(routes, list) or not all(isinstance(r, dict) and r.get('id') for r in routes):
+            raise ValueError
+        lines.append('路由方案    ' + (f'已保存 {len(routes)} 个' if routes else '尚未配置，接入账号后请创建方案'))
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        lines.append('路由方案    无法确认，请检查 native/routes.json')
+    return lines
+
+
 def report(port=None):
     try:
-        root = profiles.config_path().resolve().parent / 'native'
+        config = profiles.config_path().resolve()
+        root = config.parent / 'native'
+        setup = _setup(config, root)
     except (OSError, ValueError, RuntimeError):
         return '无法确认配置目录，请检查 QPOOL_CONFIG'
     cli = build_info()
-    lines = ['qpool 运行状态', '命令行      ' + _version(cli, cli)]
+    lines = ['qpool 运行状态', '命令行      ' + _version(cli, cli), *setup]
     path = root / 'desktop.json'
     state = None
     if path.exists() or path.is_symlink():

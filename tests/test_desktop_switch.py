@@ -122,12 +122,68 @@ class HotSwitchTests(unittest.TestCase):
         body = self.body()
         self.assertEqual(200, self.request(body)[0]); self.assert_pool()
         approval = dict(body, model='codex-auto-review')
+        first = self.native.status()['access']['desktop']
+        self.assertEqual('qpool', first['mode'])
         self.assertEqual(200, self.request(approval)[0])
         self.assertEqual('/backend-api/codex/responses', self.requests[-1][0])
         self.assertEqual('codex-auto-review', self.requests[-1][1]['model'])
         self.mode('native')
         body['input'].append({'type': 'function_call_output', 'call_id': '1', 'output': 'ok'})
         self.assertEqual(200, self.request(body)[0]); self.assert_pool()
+        self.assertEqual({'desktop': first}, self.native.status()['access'])
+
+    def test_retry_keeps_its_model_without_verifying_a_replaced_route(self):
+        from test_native import NativeTests
+        def cli(text):
+            return NativeTests.request(self, NativeTests.body(self, text),
+                headers={'X-Qpool-Entry': 'cli', 'session_id': 'cli-trial'})[0]
+
+        body = self.body()
+        self.failure = True
+        self.assertEqual(429, cli('翻译 hello'))
+        self.assertEqual(429, self.request(body)[0])
+        self.assertEqual(['gpt-test-small'] * 2, [r['model'] for r in self.completed_receipts()])
+        self.native.save_route(dict(self.route, mode='fixed', regular=[], apply_to_active=True))
+        self.assertEqual({}, self.native.status()['access'])
+        self.failure = False
+        self.assertEqual(200, cli('翻译 hello'))
+        self.assertEqual(200, self.request(body)[0])
+        retries = self.completed_receipts()[2:]
+        self.assertEqual([('retry', 'gpt-test-small')] * 2, [(r['followup_kind'], r['model']) for r in retries])
+        self.assertEqual({}, self.native.status()['access'])
+        self.assertEqual(200, cli('翻译 world'))
+        self.assertEqual(200, self.request(self.new_turn(body, '翻译 world'))[0])
+        self.completed_receipts()
+        self.assertEqual({'cli': 'gpt-test-large', 'desktop': 'gpt-test-large'},
+                         {k: v['actual_model'] for k, v in self.native.status()['access'].items()})
+
+    def test_first_connection_chooses_native_without_overwriting_a_saved_mode(self):
+        def connect(data, path='/api/desktop/hot-connect-mode'):
+            c = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)
+            try:
+                c.request('POST', path, json.dumps(data),
+                          {'Content-Type':'application/json', 'X-Qpool-Request':'1'})
+                r = c.getresponse()
+                return r.status, json.loads(r.read())
+            finally:
+                c.close()
+        self.assertEqual('qpool', desktop.read_state(self.native.root)['switch_mode'])
+        desktop.restore(self.native)
+        self.assertEqual(400, connect({})[0])
+        self.assertEqual(400, connect({'switch_mode': 'invalid'})[0])
+        self.assertIsNone(desktop.read_state(self.native.root))
+        self.assertEqual(self.original, (self.home / 'config.toml').read_text())
+        status, result = connect({'switch_mode': 'native'})
+        self.assertEqual((200, 'native'), (status, result['switch_mode']))
+        self.assertEqual('native', connect({}, '/api/desktop/hot-connect')[1]['switch_mode'])
+        self.assertEqual({}, self.native.status()['access'])
+        self.assertEqual(200, self.request(self.body())[0]); self.assert_direct()
+        self.completed_receipts()
+        receipt = self.native.status()['access']['desktop']
+        self.assertEqual(('native', 'completed'), (receipt['mode'], receipt['status']))
+        desktop.restore(self.native)
+        self.assertEqual({}, self.native.status()['access'])
+        self.assertEqual('qpool', connect({}, '/api/desktop/hot-connect')[1]['switch_mode'])
 
     def test_native_mode_survives_disabled_pool_and_rejects_wrong_identity(self):
         self.mode('native')
@@ -197,10 +253,13 @@ class HotSwitchTests(unittest.TestCase):
     def test_inline_compaction_with_its_own_turn_id_keeps_previous_mode(self):
         self.mode('native'); body = self.body()
         self.assertEqual(200, self.request(body)[0])
+        self.completed_receipts()
+        first = self.native.status()['access']
         self.mode('qpool')
         compact = self.new_turn(body, 'summarize history')
         compact['client_metadata']['x-codex-turn-metadata'] = json.dumps({'compaction': {}})
         self.assertEqual(200, self.request(compact)[0]); self.assert_direct()
+        self.assertEqual(first, self.native.status()['access'])
         self.assertEqual(200, self.request(self.new_turn(body, '翻译 next'))[0]); self.assert_pool()
 
     def test_native_transport_preserves_protocol_negotiation_headers(self):
@@ -220,6 +279,19 @@ class HotSwitchTests(unittest.TestCase):
         with patch('qp.desktop_switch.native_connection', return_value=connection):
             self.assertEqual(200, self.request(self.body())[0])
         self.assertEqual('completed', self.completed_receipts()[0]['status'])
+
+    def test_native_stream_without_terminal_event_is_unconfirmed(self):
+        self.mode('native')
+        stream = io.BytesIO(b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+        response = Mock(status=200, readline=stream.readline)
+        response.getheader.return_value = 'text/event-stream'
+        connection = Mock(); connection.getresponse.return_value = response
+        with patch('qp.desktop_switch.native_connection', return_value=connection):
+            status, raw = self.request(self.body())
+        self.assertEqual(200, status)
+        self.assertIn(b'partial', raw)
+        self.assertEqual('interrupted', self.completed_receipts()[0]['status'])
+        self.assertEqual('interrupted', self.native.status()['access']['desktop']['status'])
 
     def test_non_streaming_failed_response_is_not_a_successful_receipt(self):
         self.mode('native')

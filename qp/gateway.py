@@ -49,6 +49,22 @@ def ready_adapter(native, account, model):
         limit.release()
 
 
+def _shared_entry(session, body, headers, legacy, grant):
+    """Old desktop providers can share /v1 and its bearer with the CLI."""
+    from .desktop_switch import turn_metadata
+    try:
+        _, _, _, compact = turn_metadata(session, body, headers, False)
+    except (CollectorError, RecursionError):
+        return None  # Unclear metadata must not change the forwarding decision.
+    if compact:
+        return None
+    # The marker describes the entry point. It never authorizes the request.
+    if (not legacy and headers.get('X-Qpool-Entry') == 'cli'
+            and hmac.compare_digest(headers.get('Authorization', '').encode(), ('Bearer ' + grant).encode())):
+        return 'cli'
+    return 'legacy'
+
+
 def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=None, switch_compact=False,
            switch_legacy_account=None, switch_plan=None):
     native = handler.server.console.native
@@ -241,6 +257,17 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             if switching:
                 switch_history.committed(conn, session, switching, channel, request_id)
         receipt = request_id
+        # A running older web server may load this handler after an in-place
+        # upgrade. Missing tracking metadata must never block forwarding.
+        access = getattr(handler, 'access', None)
+        if (access is not None and binding.get('access_epoch') == access.epoch
+                and not approval and kind == 'user' and not path.endswith('/compact') and not switch_compact):
+            if switch_body is not None:
+                access.record('desktop', started, receipt)
+            else:
+                entry = _shared_entry(session, body, handler.headers, legacy, grant)
+                if entry:
+                    access.record(entry, started, receipt)
         if publish:
             native.bindings.pop(key, None)
         # Never forward the client's native OAuth credentials or arbitrary headers.

@@ -28,12 +28,23 @@ function empty(title,text,action){return add(el('div',null,'empty'),el('strong',
 function channels(){return state.settings.channels.filter(c=>c.type==='native'&&c.native_supported!==false);}
 function channelLabel(id){const c=channels().find(c=>c.id===id);if(!c)return '模型已移除';return c.model+' · '+accountLabel(c.account_id);}
 function modeLabel(mode){return {fixed:'固定主力组',local:'按任务分流 · 本地规则',model:'模型判断 · HiRoute',decider:'决策服务'}[mode]||mode;}
-function renderHome(){const n=state.native,connected=channels().length>0,routed=n.routes.length>0,active=!!n.active;const next=!connected?'accounts':!routed?'routes':'agents';$('home-title').textContent=active?'路由已就绪，回到 Codex 开始工作':'三步，开始使用 qpool';$('home-subtitle').textContent=active?'当前方案「'+n.active.name+'」会接收专用入口发出的请求。':'接入已有账号，选择模型，然后回到你熟悉的 Codex 工作。';$('home-next').textContent=active?'打开 Agent 接入 →':!connected?'接入第一个账号 →':!routed?'创建路由方案 →':'启用 Codex 入口 →';$('home-next').onclick=()=>{show(next);if(next==='accounts'&&!connected)openAccounts();if(next==='routes'&&!routed)openRoute();};
+function renderHome(){
+  const n=state.native,connected=channels().length>0,routed=n.routes.length>0,active=!!n.active;
+  const verified=['cli','desktop'].filter(key=>{
+    const row=n.access?.[key];
+    return active&&row?.mode==='qpool'&&row.status==='completed';
+  });
+  const done=verified.length>0;
+  const next=!connected?'accounts':!routed?'routes':'agents';
+  $('home-title').textContent=done?'已通过 qpool 完成提问':active?'路由已启用，试一个新聊天':'三步，开始使用 qpool';
+  $('home-subtitle').textContent=done?'已验证入口 · '+verified.map(key=>key==='cli'?'专用 CLI':'桌面常驻入口').join('、'):
+    active?'在专用 CLI 或桌面常驻入口完成一次 qpool 提问，即可确认接入。':'接入已有账号，选择模型，然后回到你熟悉的 Codex 工作。';
+  $('home-next').textContent=active?(done?'查看接入结果 →':'试用并验证 →'):!connected?'接入第一个账号 →':!routed?'创建路由方案 →':'启用 Codex 入口 →';$('home-next').onclick=()=>{show(next);if(next==='accounts'&&!connected)openAccounts();if(next==='routes'&&!routed)openRoute();};
 $('steps').replaceChildren();[
  ['连接账号',connected,state.accounts.length+' 个账号 · '+channels().length+' 个可选模型','发现本机登录，读取订阅额度与模型目录。','accounts'],
  ['配置路由',routed,n.routes.length+' 个方案已保存','为常规任务与复杂任务选择合适的模型。','routes'],
- ['接入 Agent',active,active?'Codex · '+n.active.name:'未启用','用专用入口打开原 Codex，沿用原有工作流。','agents']
-].forEach(([title,done,detail,description,view],i)=>{const card=el('div',null,'step-card');add(card,add(el('div',null,'step-top'),el('span',String(i+1).padStart(2,'0'),'step-num'),badge(done?'已完成':'待设置',done?'good':'')),el('h3',title),el('p',done?detail:description),btn(done?'查看设置 →':'开始设置 →',()=>{show(view);if(view==='accounts'&&!done)openAccounts();if(view==='routes'&&!done)openRoute();}));$('steps').append(card);});renderSessions($('home-sessions'),n.sessions.slice(0,4));}
+ ['接入 Agent',done,done?'已验证 · '+n.active.name:'',active?'用专用 CLI 试一次提问，查看实际执行结果。':'启用路由后，用专用 CLI 试一个新聊天。','agents']
+].forEach(([title,done,detail,description,view],i)=>{const card=el('div',null,'step-card');add(card,add(el('div',null,'step-top'),el('span',String(i+1).padStart(2,'0'),'step-num'),badge(done?'已完成':view==='agents'&&active?'待验证':'待设置',done?'good':'')),el('h3',title),el('p',done?detail:description),btn(done?'查看设置 →':'开始设置 →',()=>{show(view);if(view==='accounts'&&!done)openAccounts();if(view==='routes'&&!done)openRoute();}));$('steps').append(card);});renderSessions($('home-sessions'),n.sessions.slice(0,4));}
 function renderAccounts(){
  const target=$('account-list');target.replaceChildren();$('account-summary').textContent=state.accounts.length+' 个账号 / '+channels().length+' 个 Codex 路由模型';
  if(!state.accounts.length){target.append(empty('还没有接入账号','连接 Pro / Plus 订阅或 OpenAI 官方 API。',btn('接入账号',openAccounts,'primary')));return;}
@@ -63,7 +74,63 @@ function renderAccounts(){
  });
 }
 function renderRoutes(){const target=$('route-list');target.replaceChildren();if(!state.native.routes.length){target.append(empty('创建第一条路由','选择已接入账号的模型，保存后即可在 Codex 入口启用。',btn('新建路由',()=>openRoute(),'primary')));return;}state.native.routes.forEach(r=>{const card=el('article',null,'route-card');add(card,add(el('div',null,'route-card-head'),el('h2',r.name),badge(state.native.active?.id===r.id?'使用中':'已保存',state.native.active?.id===r.id?'good':'')),el('p',modeLabel(r.mode)+' · '+(r.account_strategy==='earliest_reset'?'优先使用更早重置的订阅':'按组内顺序选择订阅')));if(r.auto_failover)card.append(el('p','额度耗尽后，下一次提问自动切换订阅','hint'));if(r.decision)card.append(el('p','决策：'+(r.decision.provider==='account'?channelLabel(r.decision.channel_id):'HiRoute 服务')+' · 最长 '+r.decision.timeout_seconds+' 秒','hint'));for(const [key,label] of [['regular','常规组'],['primary','主力组']]){if(key==='regular'&&r.mode==='fixed')continue;card.append(add(el('div',null,'route-group'),el('span',label),el('strong',r[key].map(channelLabel).join('；'))));}card.append(add(el('div',null,'route-actions'),btn('编辑方案',()=>openRoute(r),'secondary'),btn('用于 Codex →',()=>{show('agents');$('agent-route').value=r.id;},'quiet')));target.append(card);});}
-function renderAgent(){const n=state.native,select=$('agent-route'),previous=select.value;select.replaceChildren();if(!n.routes.length){const o=el('option','请先创建路由方案');o.value='';select.append(o);}n.routes.forEach(r=>{const o=el('option',r.name+' · '+modeLabel(r.mode));o.value=r.id;select.append(o);});select.value=n.routes.some(r=>r.id===previous)?previous:n.active?.id||n.routes[0]?.id||'';$('enable-agent').disabled=!n.routes.length||!n.codex_installed;$('launch-agent').disabled=!n.active;$('copy-entry').disabled=!n.active;$('disable-agent').disabled=!n.active;$('agent-status').textContent=n.active?'已启用 · '+n.active.name:'未启用';$('agent-status').className='badge '+(n.active?'good':'');$('entry-command').textContent=n.entry_command||'启用路由后自动生成入口';$('dependency-status').textContent='Codex CLI '+(n.codex_installed?'已找到':'未安装')+' · 本地适配器 '+(n.adapter_installed?'已找到':'未安装');if(!$('agent-cwd').value)$('agent-cwd').value=state.cwd;const d=n.desktop||{};$('connect-desktop').disabled=!n.active||(d.connected&&!d.needs_upgrade);$('connect-desktop').textContent='接入常驻入口';$('install-control').disabled=!d.connected||!d.hot_switch;$('desktop-native').disabled=!d.connected||!d.hot_switch||d.switch_mode==='native';$('desktop-qpool').disabled=!d.connected||!d.hot_switch||!n.active||d.switch_mode==='qpool';$('restore-desktop').disabled=!d.can_restore;$('desktop-status').textContent=d.connected?(d.hot_switch?'默认模式：'+(d.switch_mode==='native'?'原生直通':'qpool 路由'):'旧版桌面入口'):'未接入';$('desktop-status').className='badge '+(d.connected?'good':'');$('desktop-detail').textContent=d.error||('配置：'+(d.config_path||'')+(d.backup_path?' · 备份：'+d.backup_path:''))+(d.legacy_resume_command?' · 旧聊天使用当前原生登录账号继续：'+d.legacy_resume_command:'');}
+function renderAccess(n){
+  const panel=$('access-status');
+  panel.replaceChildren();
+  if(!n.access){
+    panel.append(el('p','当前网关没有提供接入验证信息，请检查网关版本。','hint'));
+    return;
+  }
+  const labels={cli:'专用 CLI',desktop:'桌面常驻入口',legacy:'旧版或未标记入口'};
+  const statuses={running:'请求中',completed:'已完成',failed:'生成失败',interrupted:'结果未确认'};
+  for(const entry of Object.keys(labels)){
+    const r=n.access[entry];
+    if(!r&&entry==='legacy')continue;
+    const row=el('div',null,'access-row');
+    const summary=add(el('div',null,'access-summary'),el('strong',labels[entry]));
+    if(!r){
+      const hint=entry==='desktop'&&!n.desktop?.hot_switch?'未接入':entry==='cli'&&!n.active?'待启用':'等待提问';
+      panel.append(add(row,summary,el('span',hint,'muted')));
+      continue;
+    }
+    const routed=r.mode==='qpool';
+    const success=routed&&r.status==='completed'&&entry!=='legacy';
+    summary.append(el('span',routed?'qpool 路由':'原生直通','muted'));
+    const result=badge(statuses[r.status]||'结果未确认',success?'good':r.status==='completed'?'':'warn');
+    const model=r.actual_model?'实际模型 '+r.actual_model:'所选模型 '+(r.model||'未知')+' · 上游未报告实际模型';
+    add(row,summary,result,el('div',receiptAccount(r)+' · '+model,'access-execution'),
+      el('small',date(r.started,true)+' · 聊天 '+r.session,'muted'));
+    const hint=r.status==='interrupted'?'请先核对聊天输出，避免重复发送。':
+      entry==='legacy'?'无法据此验证新版 CLI 或桌面常驻入口。':
+      !routed?'请求经过本地网关，使用原生账号和模型。':
+      r.status==='failed'?'请在「会话与用量」查看失败记录。':'';
+    if(hint)row.append(el('small',hint));
+    panel.append(row);
+  }
+}
+function renderAgent(){
+  const n=state.native,select=$('agent-route'),previous=select.value;select.replaceChildren();if(!n.routes.length){const o=el('option','请先创建路由方案');o.value='';select.append(o);}n.routes.forEach(r=>{const o=el('option',r.name+' · '+modeLabel(r.mode));o.value=r.id;select.append(o);});select.value=n.routes.some(r=>r.id===previous)?previous:n.active?.id||n.routes[0]?.id||'';
+  $('enable-agent').disabled=!n.routes.length||!n.codex_installed;
+  $('launch-agent').disabled=!n.active||!n.codex_installed;
+  $('copy-entry').disabled=!n.active;
+  $('disable-agent').disabled=!n.active;
+  $('agent-status').textContent=n.active?'已启用 · '+n.active.name:'未启用';
+  $('agent-status').className='badge '+(n.active?'good':'');
+  $('entry-command').textContent=n.entry_command||'启用路由后自动生成入口';
+  $('dependency-status').textContent='Codex CLI '+(n.codex_installed?'已找到':'未安装')+' · 本地适配器 '+(n.adapter_installed?'已找到':'未安装');if(!$('agent-cwd').value)$('agent-cwd').value=state.cwd;
+  const d=n.desktop||{};
+  $('connect-desktop').disabled=!n.active||!!d.can_restore||!n.access;
+  $('connect-desktop').textContent='接入常驻入口';
+  $('install-control').disabled=!d.connected||!d.hot_switch;
+  $('desktop-native').disabled=!d.connected||!d.hot_switch||d.switch_mode==='native';
+  $('desktop-qpool').disabled=!d.connected||!d.hot_switch||!n.active||d.switch_mode==='qpool';
+  $('restore-desktop').disabled=!d.can_restore;
+  $('desktop-status').textContent=d.connected?(d.hot_switch?'默认模式：'+(d.switch_mode==='native'?'原生直通':'qpool 路由'):'旧版桌面入口'):'未接入';
+  $('desktop-status').className='badge '+(d.connected?'good':'');
+  $('desktop-detail').textContent=d.error||('配置：'+(d.config_path||'')+(d.backup_path?' · 备份：'+d.backup_path:''))+(d.legacy_resume_command?' · 旧聊天使用当前原生登录账号继续：'+d.legacy_resume_command:'');
+  $('desktop-setup').hidden=!!d.can_restore;
+  renderAccess(n);
+}
 function accountNote(id){
   const notes=state.native.account_notes||{};
   return Object.hasOwn(notes,id)?notes[id]:'';
@@ -598,10 +665,10 @@ $('route-form').onsubmit=async e=>{
     return '路由已保存并启用，请打开新的 Codex 会话。';
   });
 };
-$('enable-agent').onclick=async()=>{try{await busy($('enable-agent'),()=>api('/api/agent/enable',{route_id:$('agent-route').value}));await refresh();notice('专用入口已启用，点击“打开 Codex”开始使用。');}catch(e){}};
+$('enable-agent').onclick=async()=>{try{await busy($('enable-agent'),()=>api('/api/agent/enable',{route_id:$('agent-route').value}));await refresh();notice('路由已启用。可用专用 CLI 试一个新聊天。');}catch(e){}};
 $('disable-agent').onclick=async()=>{try{await api('/api/agent/disable',{});await refresh();notice('qpool 入口已停用。已发出的请求可能继续完成。');}catch(e){notice(e.message,true);}};
 $('copy-entry').onclick=async()=>{try{await navigator.clipboard.writeText(state.native.entry_command);notice('启动命令已复制，在项目目录中粘贴即可使用。');}catch(e){notice('复制失败，可选中下方启动命令复制。',true);}};
-$('launch-agent').onclick=async()=>{try{await busy($('launch-agent'),()=>api('/api/agent/launch',{cwd:$('agent-cwd').value}));notice('已请求系统终端打开 Codex。第一条请求到达后，会话页会出现实际记录。');}catch(e){}};
+$('launch-agent').onclick=async()=>{try{await busy($('launch-agent'),()=>api('/api/agent/launch',{cwd:$('agent-cwd').value}));notice('已请求打开新终端，请在 CLI 中提问，再回到这里查看接入结果。');}catch(e){}};
 $('sync').onclick=async()=>{try{const r=await busy($('sync'),()=>api('/api/sync',{}));notice('已更新 '+r.synced+' 条额度。'+r.errors.join('；'),!!r.errors.length);await refresh();}catch(e){}};
 $('sync-models').onclick=async()=>{try{const r=await busy($('sync-models'),()=>api('/api/models/sync',{}));notice('已同步 '+r.synced.length+' 个账号模型目录。'+r.errors.map(e=>e.error).join('；'),!!r.errors.length);await refresh();}catch(e){}};
 $('add-api').onclick=()=>{$('account-dialog').close();$('api-destination').textContent='保存位置：'+state.native.api_key_directory+'（仅当前系统用户可读写）';$('api-error').textContent='';$('api-dialog').showModal();};
@@ -609,7 +676,14 @@ $('api-dialog').addEventListener('close',()=>{$('api-key').value='';$('api-conse
 $('api-form').onsubmit=async e=>{e.preventDefault();const data={api_key:$('api-key').value,label:$('api-label').value,consent:$('api-consent').checked};$('api-key').value='';try{await busy($('connect-api'),()=>api('/api/accounts/api-connect',data));$('api-dialog').close();await refresh();show('accounts');notice('OpenAI API 已接入，可在路由和决策模型中选择。');}catch(e){$('api-error').textContent=e.message;}finally{data.api_key='';}};
 window.addEventListener('hashchange',()=>show(location.hash.slice(1)));show(location.hash.slice(1));refresh();setInterval(()=>{if(!document.hidden&&!document.querySelector('dialog[open]'))refresh();},5000);
 
-$('connect-desktop').onclick=async()=>{try{await busy($('connect-desktop'),()=>api('/api/desktop/hot-connect',{}));await refresh();notice('首次接入完成，请重新加载 Codex。此后可在同一聊天中切换原生和 qpool，无需重启。');}catch(e){}};
+$('connect-desktop').onclick=async()=>{
+  const switch_mode=$('desktop-initial-mode').value;
+  try{
+    const d=await busy($('connect-desktop'),()=>api('/api/desktop/hot-connect-mode',{switch_mode}));
+    await refresh();
+    notice('桌面默认模式为'+(d.switch_mode==='native'?'原生直通':'qpool 路由')+'。等当前任务结束后重新加载 Codex，再提问验证。');
+  }catch(e){}
+};
 $('install-control').onclick=async()=>{try{const result=await busy($('install-control'),()=>api('/api/desktop/control/install',{}));$('control-detail').textContent='退出桌面后运行：'+JSON.stringify(result.launcher)+'。以后通过此入口启动，聊天中切换无需重启。';notice('模型同步入口已生成；当前桌面未重启。');}catch(e){}};
 for(const mode of ['native','qpool'])$('desktop-'+mode).onclick=async()=>{try{await busy($('desktop-'+mode),()=>api('/api/desktop/mode',{mode}));await refresh();notice('桌面默认模式已改为'+(mode==='native'?'原生直通':'qpool 路由')+'。跟随默认的聊天从下一次提问生效。');}catch(e){}};
 $('restore-desktop').onclick=async()=>{try{const d=await busy($('restore-desktop'),()=>api('/api/desktop/restore',{}));await refresh();notice(d.compatibility_provider?'已恢复原生默认配置。旧聊天请用兼容命令打开：'+d.legacy_resume_command+'；使用当前原生登录账号。':'常驻入口已断开，请重启 Codex 以恢复直接连接。普通模式切换请使用原生/qpool按钮。');}catch(e){}};
