@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import desktop, desktop_switch, chat_routing
+from . import desktop, desktop_switch, chat_routing, switch_history
 from .collectors.base import CollectorError
 from .native import atomic, digest
 
@@ -24,7 +24,7 @@ def validate_plan_route(native, grant, route, *, pinned=False):
     if (grant != digest(native.grant or '') or not native.grant or not native.active or
             (route != native.active and not (pinned and isinstance(route, dict) and
                                              route.get('id') == native.active.get('id')))):
-        raise CollectorError('准备后路由已变化，请重新提问')
+        raise switch_history.SwitchError('route', '准备后路由已变化，请重新提问')
 
 
 def previous_execution(native, sid, subject, model):
@@ -201,6 +201,20 @@ def resolve(native, body, headers, session, subject, compact=False):
         binding = plan.get('binding') or {}
         automatic = binding.get('auto_move')
         move = binding.get('move_created', automatic)
+        source = None
+
+        def record_conflict(cause):
+            # A stale plan may also arrive on compaction or a late tool callback.
+            # Only a new generation can actually attempt the proposed move.
+            if move is None or plan['turn'] or compact or not turn or (source and source.get('turn') == turn):
+                return
+            try:
+                desktop_switch.require_new_question(body)
+            except CollectorError:
+                return
+            switch_history.rejected(native, session, switch_history.planned_move(binding), plan['model'],
+                                    cause, target=binding['channel']['account_id'])
+
         if callback:
             _, original, model, account = callback
             if (plan['turn'] != original or plan['mode'] != 'qpool' or plan['model'] != model
@@ -214,18 +228,22 @@ def resolve(native, body, headers, session, subject, compact=False):
                                (session, session)).fetchone()
             source = json.loads(saved['binding']) if saved and saved['binding'] else None
             if automatic:
-                if (not source or digest(json.dumps(source, sort_keys=True)) != automatic['source']
-                        or db.execute("SELECT 1 FROM legacy_migrations WHERE session=? AND state='pending'",
-                                      (session,)).fetchone()):
+                same_source = source and digest(json.dumps(source, sort_keys=True)) == automatic['source']
+                pending = same_source and db.execute(
+                    "SELECT 1 FROM legacy_migrations WHERE session=? AND state='pending'", (session,)).fetchone()
+                if not same_source or pending:
+                    record_conflict('pending' if pending else 'changed')
                     raise CollectorError('原会话或手动切换计划已变化，未自动切换')
             elif move is not None:
                 migration = db.execute("""SELECT previous_binding FROM legacy_migrations WHERE session=?
                                           AND state='pending' AND target=? AND created=?""",
                                        (session, account, move)).fetchone()
                 if not migration or not source:
+                    record_conflict('cancelled')
                     raise CollectorError('迁移计划已撤销或变更，未切换账号')
                 original = json.loads(migration['previous_binding'])['channel']['account_id']
                 if source['channel']['account_id'] != original or source['channel']['model'] != plan['model']:
+                    record_conflict('changed')
                     raise CollectorError('切换前的执行账号或模型已变化，请重新提问')
             else:
                 first_binding = source is None
@@ -247,7 +265,11 @@ def resolve(native, body, headers, session, subject, compact=False):
                 execution = dict(plan, binding=source)
         pinned = bool(execution.get('turn'))
         if execution['mode'] == 'qpool':
-            validate_plan_route(native, execution['grant'], execution['route'], pinned=pinned)
+            try:
+                validate_plan_route(native, execution['grant'], execution['route'], pinned=pinned)
+            except switch_history.SwitchError as exc:
+                record_conflict(exc)
+                raise
         if body.get('model', execution['model']) != execution['model']:
             raise CollectorError('Codex 实际模型与控制代理计划不一致')
         if not compact:
@@ -259,8 +281,14 @@ def resolve(native, body, headers, session, subject, compact=False):
                     raise CollectorError('原轮次不能触发订阅切换')
                 # A queued plan can outlive quota or the entry grant. Keep
                 # network checks outside the database write transaction.
-                native.validate_migration_target(binding['channel'], check_adapter=False)
-                validate_plan_route(native, plan['grant'], plan['route'])
+                try:
+                    native.validate_migration_target(binding['channel'], check_adapter=False)
+                    validate_plan_route(native, plan['grant'], plan['route'])
+                except CollectorError as exc:
+                    switch_history.rejected(native, session, 'auto' if automatic else 'manual', plan['model'],
+                                            exc,
+                                            source=source['channel']['account_id'], target=account)
+                    raise
             if not plan['turn']:
                 plan['turn'] = turn
                 if binding:
@@ -272,7 +300,7 @@ def resolve(native, body, headers, session, subject, compact=False):
     if metadata.get('x-codex-turn-metadata'):
         detail.pop(METADATA_KEY, None)
         body['client_metadata'] = dict(metadata, **{'x-codex-turn-metadata': json.dumps(detail)})
-    return dict(execution, route_pinned=pinned, start=start,
+    return dict(execution, session=session, route_pinned=pinned, start=start,
                 first_binding=first_binding and execution is plan,
                 bind_first_compact=compact and first_binding and execution is plan)
 

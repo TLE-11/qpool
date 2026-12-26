@@ -228,8 +228,9 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
              unit: str = "tokens", now: Optional[datetime] = None) -> Dict[str, Any]:
     now = now or ledger.now_utc()
     reasons, blocked, unknown = [], False, False
-    depleted, expired = False, False
-    if pool.get("expires_at") and ledger.parse_dt(pool["expires_at"]) <= now:
+    depleted, expired = [], False
+    valid_until = ledger.parse_dt(pool["expires_at"]) if pool.get("expires_at") else None
+    if valid_until and valid_until <= now:
         blocked = True
         expired = True
         reasons.append("pool expired")
@@ -253,11 +254,14 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
             unknown = True
             reasons.append(f"{window['key']}: missing")
             continue
-        if row["expires_at"] and ledger.parse_dt(row["expires_at"]) <= now:
-            blocked = True
-            expired = True
-            reasons.append(f"{window['key']}: expired")
-            continue
+        if row["expires_at"]:
+            expiry = ledger.parse_dt(row["expires_at"])
+            valid_until = min(valid_until, expiry) if valid_until else expiry
+            if expiry <= now:
+                blocked = True
+                expired = True
+                reasons.append(f"{window['key']}: expired")
+                continue
         if row["source_kind"] == "snapshot":
             observed = row["last_synced_at"]
             if (not observed or observed != stored["last_batch_at"]
@@ -270,14 +274,13 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
             unknown = True
             reasons.append(f"{window['key']}: unverified legacy row")
             continue
-        if row["resets_at"]:
-            reset = ledger.parse_dt(row["resets_at"])
-            if reset > now and (next_reset is None or reset < next_reset):
-                next_reset = reset
+        reset = ledger.parse_dt(row["resets_at"]) if row["resets_at"] else None
+        if reset and reset > now and (next_reset is None or reset < next_reset):
+            next_reset = reset
         value, percent = row["remaining"], row["used_percent"]
         if ((value is not None and value <= 0) or (percent is not None and percent >= 100)):
             blocked = True
-            depleted = True
+            depleted.append((window["key"], reset if row["source_kind"] == "snapshot" else None))
             reasons.append(f"{window['key']}: depleted")
         elif value is None and percent is None:
             unknown = True
@@ -294,13 +297,22 @@ def evaluate(db: Database, pool: Dict[str, Any], model: str, *, amount: float = 
         est = amount * pool["cost_per_unit"] if unit == pool["unit"] and pool.get('billing') != 'provider' else None
     else:
         est = 0.0
+    confirmed = bool(depleted) and not unknown and not expired
+    diagnostics = {}
+    if blocked and pool["kind"] == "subscription" and not amount:
+        # Ranking uses the first reset. Recovery needs the last depleted limit to reset.
+        diagnostics = dict(depleted_windows=[key for key, _ in depleted], expired=expired, recover_at=None)
+        if confirmed and all(reset for _, reset in depleted):
+            recovery = max(reset for _, reset in depleted)
+            if not valid_until or recovery < valid_until:
+                diagnostics["recover_at"] = ledger.iso(recovery)
     return {"state": state, "why": "; ".join(reasons) or "all applicable limits available",
-            "confirmed_depletion": depleted and not unknown and not expired,
+            "confirmed_depletion": confirmed,
             "next_reset": ledger.iso(next_reset) if next_reset else None,
             "remaining": min(remaining_values) if remaining_values and coverage_known else None,
             "coverage": "metered" if pool["kind"] == "payg" and not limits else
                         "known" if coverage_known and remaining_values else "unknown",
-            "est": est}
+            "est": est, **diagnostics}
 
 
 def plan_route(db: Database, amount: float, unit: str, min_tier: int,

@@ -7,7 +7,7 @@ function add(n,...children){children.filter(Boolean).forEach(c=>n.append(c));ret
 function btn(text,fn,cls='quiet'){const b=el('button',text,cls);b.type='button';b.addEventListener('click',()=>Promise.resolve(fn(b)).catch(e=>notice(e.message,true)));return b;}
 function badge(text,kind=''){return el('span',text,'badge '+kind);}
 function notice(text,error=false){$('notice').hidden=false;$('notice').textContent=text;$('notice').className=error?'error':'';}
-function date(value){return value?new Date(typeof value==='number'?value*1000:value).toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'未知';}
+function date(value,seconds=false){return value?new Date(typeof value==='number'?value*1000:value).toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:seconds?'2-digit':undefined}):'未知';}
 async function api(path,data){const options={headers:{'X-Qpool-Request':'1'}};if(data!==undefined){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(data);}const r=await fetch(path,options);const d=await r.json();if(!r.ok)throw new Error(d.error?.message||d.error||'操作失败');return d;}
 async function busy(button,action){const text=button.textContent;button.disabled=true;button.textContent='处理中…';try{return await action();}catch(e){notice(e.message,true);throw e;}finally{button.disabled=false;button.textContent=text;}}
 function show(view){
@@ -126,6 +126,9 @@ function renderSessions(target,rows){
 }
 
 let editingChats;
+function chatLabel(id,chat){
+  return [id,accountLabel(chat.account_id),chat.model,chat.pending?'切换待生效':''].filter(Boolean).join(' · ');
+}
 function openChat(session){
   editingChats=state.native.chats;
   const chats=editingChats,select=$('chat-session');
@@ -134,8 +137,7 @@ function openChat(session){
   for(const id of ids){
     const chat=chats[id];
     if(!chat)continue;
-    const label=[id,accountLabel(chat.account_id),chat.model,chat.pending?'切换待生效':''].filter(Boolean).join(' · ');
-    select.append(new Option(label,id));
+    select.append(new Option(chatLabel(id,chat),id));
   }
   if(session)select.value=session;
   $('chat-dialog').showModal();
@@ -148,15 +150,58 @@ function showChat(){
   const defaultMode=state.native.desktop?.switch_mode;
   $('chat-mode').options[0].textContent='跟随默认'+(defaultMode?'（'+(defaultMode==='qpool'?'qpool 路由':'原生直通')+'）':'');
   $('chat-mode').value=chat.mode||'default';
-  $('chat-binding').textContent=chat.account_id?[accountLabel(chat.account_id),chat.model].filter(Boolean).join(' · '):'此聊天尚未绑定 qpool 执行账号。';
+  $('chat-binding').textContent=bindingLabel(chat);
   $('chat-pending').hidden=!chat.pending;
   $('chat-pending-detail').textContent=chat.pending?'下一次 qpool 新提问将切换到 '+accountLabel(chat.pending)+'。':'';
   $('chat-consent').checked=false;
   target.replaceChildren();
   for(const id of chat.targets)target.append(new Option(accountLabel(id),id));
   $('chat-migration').hidden=!!chat.pending||!chat.account_id||!chat.targets.length;
-  if(chat.account_id&&!chat.pending&&!chat.targets.length)$('chat-binding').textContent+=' · 暂无手动切换目标';
   checkChat();
+}
+
+function bindingLabel(chat){
+  if(!chat.account_id)return '此聊天尚未绑定 qpool 执行账号。';
+  const note=!chat.pending&&chat.targets?.length===0?'暂无手动切换目标':'';
+  return [accountLabel(chat.account_id),chat.model,note].filter(Boolean).join(' · ');
+}
+
+function historyEntry({at,kind,source,target,model,status,reason,action}){
+  const head=el('div',null,'history-head');
+  const from=source&&accountLabel(source),to=target&&accountLabel(target);
+  const method={auto:'自动',manual:'手动'}[kind];
+  let account=to;
+  if(status==='rejected'){
+    head.append(badge((method||'')+'切换未生效','warn'));
+    account=[from&&'原账号 '+from,to&&'候选 '+to].filter(Boolean).join(' · ');
+  }else{
+    if(method){
+      head.append(badge('已'+method+'切换','good'));
+      account=(from?from+' → ':'切换至 ')+(to||'账号未记录');
+    }
+    const labels={running:'请求中',completed:'已完成',failed:'生成失败',interrupted:'结果未确认'};
+    head.append(badge(labels[status]||'未知',status==='completed'?'good':status==='failed'?'bad':''));
+  }
+  head.append(el('span',date(at,true)));
+  return add(el('article'),head,el('strong',account||'账号未记录'),
+    model&&el('div',model,'hint'),reason&&el('p',reason),action&&el('p',action,'hint'));
+}
+
+function renderChatHistory(history){
+  const list=$('history-list');
+  list.replaceChildren();
+  $('chat-history').hidden=!history?.length;
+  if(!history?.length)return;
+  list.append(historyEntry(history[0]));
+  if(history.length>1){
+    list.append(add(el('details'),el('summary','查看更早的 '+(history.length-1)+' 条记录'),
+      ...history.slice(1).map(historyEntry)));
+  }
+}
+
+function quotaDetail({reason,resets_at,recover_at}){
+  if(recover_at)return reason+' · 预计最早恢复 '+date(recover_at,true)+'，届时请同步额度确认';
+  return [reason,resets_at?'下次重置 '+date(resets_at):''].filter(Boolean).join(' · ');
 }
 
 let chatCheckVersion=0;
@@ -165,20 +210,27 @@ async function checkChat(){
   const session=$('chat-session').value,chat=editingChats[session];
   const result=$('chat-check'),version=++chatCheckVersion;
   const current=()=>version===chatCheckVersion&&$('chat-dialog').open;
+  renderChatHistory();
   result.textContent='正在读取本地记录…';
   try{
-    const {message,options}=await api('/api/sessions/failover',{
+    const {message,options,history,current:changed}=await api('/api/sessions/failover',{
       session,account_id:chat.account_id,model:chat.model
     });
     if(!current())return;
+    $('chat-session').selectedOptions[0].text=chatLabel(session,changed||chat);
+    $('chat-binding').textContent=bindingLabel(changed||chat);
+    if(changed){
+      $('chat-migration').hidden=$('chat-pending').hidden=true;
+      $('chat-consent').checked=false;
+    }
+    renderChatHistory(history);
     result.replaceChildren(el('p',message));
     const labels={selected:'预计首选',available:'可备用',blocked:'不可用',excluded:'未匹配',unknown:'待确认'};
     for(const option of options){
-      const {account_id,state:status,reason,resets_at}=option;
-      const detail=[reason,resets_at?'下次重置 '+date(resets_at):''].filter(Boolean).join(' · ');
+      const {account_id,state:status}=option;
       result.append(add(el('div',null,'preview-option'),
         badge(labels[status],['selected','available'].includes(status)?'good':'warn'),
-        add(el('div'),el('strong',accountLabel(account_id)),el('p',detail,'hint'))));
+        add(el('div'),el('strong',accountLabel(account_id)),el('p',quotaDetail(option),'hint'))));
     }
   }catch(error){
     if(current())result.textContent='未能完成预检。'+error.message;
@@ -422,11 +474,10 @@ function previewResult({group,options,error}){
   if(error)result.append(el('p',error,'error-text'));
   const labels={selected:'预计选用',available:'可用',blocked:'已排除',unknown:'未知'};
   for(const option of options){
-    const {account_id,model,state:status,reason,resets_at}=option;
-    const detail=[reason,resets_at?'重置 '+date(resets_at):''].filter(Boolean).join(' · ');
+    const {account_id,model,state:status}=option;
     result.append(add(el('div',null,'preview-option'),
       badge(labels[status]||status,status==='selected'?'good':status==='available'?'':'warn'),
-      add(el('div'),el('strong',model+' · '+accountLabel(account_id)),el('p',detail,'hint'))));
+      add(el('div'),el('strong',model+' · '+accountLabel(account_id)),el('p',quotaDetail(option),'hint'))));
   }
 }
 function updatePreviewGroup(){

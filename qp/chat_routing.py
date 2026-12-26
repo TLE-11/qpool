@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 import re
 
-from . import candidates, desktop, profiles
+from . import candidates, desktop, profiles, switch_history
 from .collectors.base import CollectorError
 
 
@@ -53,16 +53,13 @@ def preview_failover(native, data):
     sid = session_id(data)
 
     def unavailable(message):
-        return {'message': message, 'options': []}
+        return {'message': message, 'options': [], 'history': history}
 
     route = native.active
-    if not route or not native.grant:
-        return unavailable('没有启用中的 qpool 方案。')
-    if route.get('auto_failover') is not True:
-        return unavailable('当前方案未开启自动切换订阅。')
     uri = Path(native.receipt_path).resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute('BEGIN')
         row = conn.execute("""
             SELECT d.subject, m.mode, l.route AS legacy_route, s.route,
                    COALESCE(l.binding, s.binding) AS binding, p.state
@@ -70,8 +67,18 @@ def preview_failover(native, data):
             LEFT JOIN chat_modes m USING(session) LEFT JOIN legacy_bindings l USING(session)
             LEFT JOIN session_bindings s USING(session) LEFT JOIN legacy_migrations p USING(session)
             WHERE d.session IS NOT NULL OR l.session IS NOT NULL""", (sid,)).fetchone()
-    if not row:
-        raise CollectorError('找不到可管理的聊天，请刷新列表')
+        if not row:
+            raise CollectorError('找不到可管理的聊天，请刷新列表')
+        history = switch_history.recent(conn, sid)
+    binding = json.loads(row['binding'] or '{}')
+    previous = binding.get('channel') or {}
+    current = {k: previous.get(k) for k in ('account_id', 'model')}
+    if any(current[k] != data.get(k) for k in current):
+        return dict(unavailable('执行账号或模型已变更，请刷新聊天列表后重试。'), current=current)
+    if not route or not native.grant:
+        return unavailable('没有启用中的 qpool 方案。')
+    if route.get('auto_failover') is not True:
+        return unavailable('当前方案未开启自动切换订阅。')
     if not row['binding']:
         return unavailable('此聊天尚未绑定 qpool 执行账号。')
     if row['state'] == 'pending':
@@ -83,19 +90,15 @@ def preview_failover(native, data):
     revision = digest(json.dumps(route, sort_keys=True))
     if row['legacy_route'] != route['id'] and row['route'] != revision:
         return unavailable('聊天绑定的方案与当前方案不同，请检查原方案。')
-    binding = json.loads(row['binding'])
     if type(binding.get('user_count')) is not int:
         return unavailable('旧绑定缺少轮次信息，无法确认自动切换条件。')
-    previous = binding['channel']
-    if previous['account_id'] != data.get('account_id') or previous['model'] != data.get('model'):
-        return unavailable('执行账号或模型已变更，请刷新聊天列表后重试。')
     config = profiles.load()
     if config['accounts'].get(previous['account_id'], {}).get('agent') == 'openai_api':
         return unavailable('此聊天已绑定付费 API，不能自动切换订阅。')
     with closing(sqlite3.connect(native.db_path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN')
-        return candidates.preview_failover(config, db, route, previous)
+        return dict(candidates.preview_failover(config, db, route, previous), history=history)
 
 
 def chat_status(db, route, migrations):

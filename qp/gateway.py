@@ -9,7 +9,7 @@ import time
 import io
 import zstandard
 
-from . import candidates, profiles, openai_account, desktop
+from . import candidates, profiles, openai_account, desktop, switch_history
 from .collectors.base import CollectorError
 
 
@@ -71,19 +71,30 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
     if path not in ('/v1/responses', '/v1/responses/compact'):
         handler.respond(404, {'error': {'message': '仅支持 Codex Responses 请求'}})
         return
+
+    def reject_busy(message):
+        # Only a validated, prepared desktop turn already has a known move.
+        if switch_plan and switch_plan.get('start'):
+            planned = switch_plan['binding']
+            kind = switch_history.planned_move(planned)
+            if kind:
+                target = planned['channel']
+                switch_history.rejected(native, switch_plan['session'], kind, target['model'], 'busy',
+                                        target=target['account_id'])
+        handler.respond(429, {'error': {'message': message}})
+
     # Reject already saturated traffic before any billable model decision.
     # Reacquire for execution only once the chosen account is ready.
     if not native.slots.acquire(blocking=False):
-        handler.respond(429, {'error': {'message': 'qpool 当前已有 4 个请求运行，请稍后重试'}})
-        return
+        return reject_busy('qpool 当前已有 4 个请求运行，请稍后重试')
     native.slots.release()
     if not native.admission.acquire(blocking=False):
-        handler.respond(429, {'error': {'message': 'qpool 请求排队已满，请稍后重试'}})
-        return
+        return reject_busy('qpool 请求排队已满，请稍后重试')
     resources = ExitStack()
     resources.callback(native.admission.release)
     upstream = None
     receipt = None
+    switching = None
     started = time.time()
     committed = False
     outcome = 'failed'
@@ -125,8 +136,6 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             raise CollectorError('当前 qpool 会话请选择 qpool auto；原模型请在 OpenAI 会话中使用')
         if switch_plan is not None:
             from . import control
-            control.validate_plan_route(native, switch_plan['grant'], switch_plan['route'],
-                                        pinned=switch_plan['route_pinned'])
             binding, session = switch_plan['binding'], digest(raw_session)[:16]
         elif approval:
             binding, session = native.approval_binding(body, handler.headers, approval_account)
@@ -138,6 +147,10 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             binding, session = native.select(body, handler.headers, path.endswith('/compact') or switch_compact,
                                              defer_migration=True, **selection)
         channel = binding['channel']
+        switching = switch_history.planned_move(binding)
+        if switch_plan is not None:
+            control.validate_plan_route(native, switch_plan['grant'], switch_plan['route'],
+                                        pinned=switch_plan['route_pinned'])
         if switch_body is not None:
             from .desktop_switch import validate_target
             validate_target(native, body, switch_model, channel['model'])
@@ -221,6 +234,8 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
                 (request_id, session, binding['route'], account.get('label', account['id']), channel['model'],
                  binding['decision'], 'running', started, binding.get('decision_id'), channel['account_id'], policy,
                  account['agent'], binding.get('model_group'), binding.get('requested_group'), task, task))
+            if switching:
+                switch_history.committed(conn, session, switching, channel, request_id)
         receipt = request_id
         if publish:
             native.bindings.pop(key, None)
@@ -265,8 +280,8 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
                             usage = result.get('usage') if isinstance(result.get('usage'), dict) else {}
                             actual_model = result.get('model')
                             outcome, error = 'completed', None
-                        elif event.get('type') in ('response.failed', 'error'):
-                            outcome, error = 'failed', '上游生成失败；未自动切换账号或重放'
+                        elif event.get('type') in ('response.failed', 'error', 'response.incomplete'):
+                            outcome, error = 'failed', '上游生成未完成，qpool 未自动重发本次请求'
                     except (ValueError, TypeError, AttributeError):
                         pass
                 handler.wfile.write(line)
@@ -283,10 +298,14 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             handler.respond(200, raw, 'application/json')
             committed = True
     except AccountBusy as exc:
+        if switching:
+            switch_history.rejected(native, session, switching, channel['model'], 'busy', target=channel['account_id'])
         handler.respond(429, {'error': {'message': str(exc)}})
     except (BrokenPipeError, ConnectionResetError):
         outcome, error = 'interrupted', '客户端连接中断；未自动重放'
     except Exception as exc:
+        if switching and not receipt:
+            switch_history.rejected(native, session, switching, channel['model'], exc, target=channel['account_id'])
         error = str(exc) if isinstance(exc, CollectorError) else '请求失败或超时，请检查本地适配器和账号连接'
         if not committed:
             handler.respond(502, {'error': {'message': error, 'type': 'qpool_error'}})

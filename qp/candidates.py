@@ -6,6 +6,7 @@ import sqlite3
 from types import SimpleNamespace
 
 from . import ledger, pools
+from .switch_history import SwitchError
 from .collectors.base import CollectorError
 
 
@@ -17,17 +18,22 @@ def _quota(db, pool, model, refresh, refreshed, evaluate):
         try:
             refresh(aid)
         except CollectorError:
-            return 'unknown', '刷新失败，订阅额度待确认', None
+            return 'unknown', '刷新失败，请重新同步额度', None, None
         verdict = evaluate(db, pool, model)
     if verdict['state'] == 'ready':
-        return 'available', '订阅额度可用', verdict.get('next_reset')
+        return 'available', '订阅额度可用', verdict.get('next_reset'), None
     if verdict['state'] == 'unknown':
-        return 'unknown', '订阅额度缺失或已过期，请同步额度', None
-    reasons = verdict.get('why', '').split('; ')
-    for key, name in [('five_hour', '5 小时'), ('seven_day', '每周')]:
-        if key + ': depleted' in reasons:
-            return 'blocked', name + '额度已耗尽', None
-    return 'blocked', '订阅额度已耗尽或失效', None
+        return 'unknown', '订阅额度缺失或已过期，请同步额度', None, None
+    if verdict.get('expired'):
+        return 'blocked', '订阅或额度窗口已过期，请检查账号并同步额度', None, None
+    labels = {'five_hour': '5 小时', 'seven_day': '每周'}
+    windows = dict.fromkeys(labels.get(key, '其他窗口') for key in verdict.get('depleted_windows', ()))
+    reason = '、'.join(windows) + '额度已耗尽' if windows else '订阅额度已耗尽或失效'
+    if not verdict.get('confirmed_depletion'):
+        reason += '，请同步额度确认'
+    elif not verdict.get('recover_at'):
+        reason += '，恢复时间未知'
+    return 'blocked', reason, None, verdict.get('recover_at')
 
 
 def primary_accounts(config, route):
@@ -64,7 +70,7 @@ def choose(config, db, route, group, *, bound_account=None, manual_model=None, r
         rows = []
         for channel in channels:
             pool = config['pools'][channel['pool_id']]
-            state, reset = 'blocked', None
+            state, reset, recovery = 'blocked', None, None
             if bound_account is not None and aid != bound_account:
                 reason = '会话已绑定其他账号'
             elif channel.get('type') != 'native' or not channel.get('available', True):
@@ -79,14 +85,16 @@ def choose(config, db, route, group, *, bound_account=None, manual_model=None, r
             elif pool['kind'] != 'subscription':
                 reason = '此渠道不支持订阅额度'
             else:
-                state, reason, reset = _quota(db, pool, channel['model'], refresh, refreshed, evaluate)
+                state, reason, reset, recovery = _quota(db, pool, channel['model'], refresh, refreshed, evaluate)
                 # Only a subscription can win before all other accounts are checked.
                 if live and not dynamic and state == 'available':
                     return channel, '', []
                 if state == 'unknown':
                     unknown = True
-            rows.append((channel, dict(account_id=aid, model=channel['model'], state=state,
-                                       reason=reason, resets_at=reset)))
+            option = dict(account_id=aid, model=channel['model'], state=state, reason=reason, resets_at=reset)
+            if state == 'blocked' and pool['kind'] == 'subscription':
+                option['recover_at'] = recovery
+            rows.append((channel, option))
         # Rank accounts by the model they would actually run. A primary fallback
         # must not outrank the account's own regular model just because it resets sooner.
         reset = next((o['resets_at'] for _, o in rows if o['state'] == 'available'), None)
@@ -209,10 +217,12 @@ def failover_target(config, db, route, previous, group, *, refresh=None, snapsho
             return None
 
     eligible = _standby_route(route, channels, previous)
-    selected, _, _ = choose(config, db, eligible, 'primary', live=True, refresh=refresh,
-                            snapshot_time=snapshot_time)
+    selected, _, options = choose(config, db, eligible, 'primary', live=True, refresh=refresh,
+                                  snapshot_time=snapshot_time)
     if not selected:
-        raise CollectorError('当前订阅额度已耗尽，其他订阅没有可用的同款模型，请同步额度或等待重置')
+        if not options:
+            raise SwitchError('model')
+        raise SwitchError('unknown' if any(o['state'] == 'unknown' for o in options) else 'blocked')
     return selected
 
 

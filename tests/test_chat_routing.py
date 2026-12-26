@@ -103,7 +103,9 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertEqual('selected', self.post('failover', **current)['options'][0]['state'])
         self.exhaust(source)
         self.send(self.new_turn(body, '继续'), self.aid)
-        self.assertIn('变更', self.post('failover', **current)['message'])
+        changed = self.post('failover', **current)
+        self.assertIn('变更', changed['message'])
+        self.assertEqual(dict(account_id=self.aid, model=current['model']), changed['current'])
 
     def test_preflight_is_read_only_and_observes_quota_unknowns_and_manual_priority(self):
         from pathlib import Path
@@ -137,6 +139,56 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertIn('手动', self.post('failover', **current)['message'])
         self.assertEqual(self.aid, self.chat()['pending'])
 
+    def test_stream_failure_does_not_undo_a_move_or_replay_history(self):
+        body, source = self.automatic()
+        self.stream_error = 'response.failed'
+        second = self.new_turn(body, 'private prompt')
+        self.send(second, self.aid)
+        row = self.completed_receipts()[-1]
+        self.assertEqual(('failed', self.aid), (row['status'], self.chat()['account_id']))
+        self.assertIn('已自动切换', row['account_policy'])
+        self.assertNotIn('未自动切换', row['error'])
+        self.assertIn('未自动重发', row['error'])
+        self.assertEqual(2, len(self.requests))
+        self.stream_error = None
+        self.send(self.new_turn(second, '翻译 again'), self.aid)
+        chat = self.chat()
+        history = self.post('failover', account_id=chat['account_id'], model=chat['model'])['history']
+        self.assertEqual([('request', 'completed'), ('auto', 'failed'), ('request', 'completed')],
+                         [(h['kind'], h['status']) for h in history])
+        self.assertEqual((source, self.aid), (history[1]['source'], history[1]['target']))
+        self.assertIn('未自动重发', history[1]['action'])
+        self.assertNotIn('private prompt', json.dumps(history))
+        self.assertNotIn('secret upstream detail', json.dumps(history))
+        # Existing receipts get neutral wording without rewriting the audit log.
+        old = '上游生成失败；未自动切换账号或重放'
+        with self.native.receipts() as db:
+            db.execute('UPDATE requests SET error=? WHERE id=?', (old, row['id']))
+        self.assertNotIn('未自动切换', self.native.status()['sessions'][1]['error'])
+        self.assertEqual(old, self.completed_receipts()[1]['error'])
+
+    def test_declined_switch_is_not_a_model_request_or_a_new_binding(self):
+        body, source = self.automatic()
+        self.exhaust(self.aid)
+        totals = self.console.analytics(1)['totals']
+        code, _ = self.request(self.new_turn(body, 'continue'))
+        self.assertEqual(502, code)
+        chat = self.chat()
+        self.assertEqual(source, chat['account_id'])
+        history = self.post('failover', account_id=source, model=chat['model'])['history']
+        failed = history[0]
+        self.assertEqual(('auto', 'rejected', source, None),
+                         (failed['kind'], failed['status'], failed['source'], failed['target']))
+        self.assertIn('耗尽', failed['reason'])
+        self.assertIn('同步', failed['action'])
+        self.assertEqual(1, len(self.requests))
+        self.assertEqual(totals, self.console.analytics(1)['totals'])
+        # A different chat must never inherit the refusal or the first chat's binding.
+        self.exhaust(self.aid, 10)
+        self.send(self.body(), self.aid, headers={'session_id': 'other'})
+        other = self.post('failover', session=digest('other')[:16], account_id=self.aid, model=chat['model'])
+        self.assertEqual(['request'], [h['kind'] for h in other['history']])
+
     def test_automatic_switch_sticks_until_next_depletion_and_keeps_history(self):
         body, source = self.automatic()
         self.assertEqual(502, self.request(body)[0])  # same-turn retry
@@ -167,6 +219,9 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertEqual(source, self.chat()['account_id'])
         with self.native.slots, self.native.slots, self.native.slots, self.native.slots:
             self.assertEqual(429, self.request(plan)[0])
+        busy = self.post('failover', account_id=source, model='gpt-test-small')['history'][0]
+        self.assertEqual(('rejected', self.aid), (busy['status'], busy['target']))
+        self.assertIn('繁忙', busy['reason'])
         self.exhaust(source, 10)
         self.assertEqual(502, self.request(plan)[0])
         self.assertEqual(source, self.chat()['account_id'])
@@ -213,6 +268,9 @@ class ChatRoutingTests(unittest.TestCase):
             with self.native.receipts() as db:
                 pin = db.execute('SELECT turn FROM desktop_turns WHERE session=?', (self.sid,)).fetchone()
                 self.assertEqual(body['client_metadata']['turn_id'], pin['turn'])
+            event = self.post('failover', account_id=source, model='gpt-test-small')['history'][0]
+            self.assertEqual(('rejected', self.aid), (event['status'], event['target']))
+            self.assertIn('已变化' if account == source else '额度不可用', event['reason'])
             self.exhaust(account, 100 if account == source else 10)
         self.send(question, self.aid)
 
@@ -223,6 +281,9 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertEqual(502, self.request(delayed)[0])
         self.assertEqual(source, self.chat()['account_id'])
         self.assertEqual(self.aid, self.chat()['pending'])
+        event = self.post('failover', account_id=source, model='gpt-test-small')['history'][0]
+        self.assertEqual(('auto', 'rejected', self.aid), (event['kind'], event['status'], event['target']))
+        self.assertIn('手动', event['reason'])
         self.send(self.controlled(self.prepare()), self.aid)
         self.assertNotIn('自动切换', self.completed_receipts()[-1]['account_policy'])
 
@@ -231,11 +292,16 @@ class ChatRoutingTests(unittest.TestCase):
         delayed = self.controlled(self.prepare())
         self.exhaust(self.aid)
         self.assertEqual(502, self.request(delayed)[0])
+        event = self.post('failover', account_id=source, model='gpt-test-small')['history'][0]
+        self.assertEqual(('rejected', source, self.aid), (event['status'], event['source'], event['target']))
         self.assertEqual(502, self.request(self.new_turn(delayed, 'next'))[0])
         self.exhaust(self.aid, 10)
         self.native.save_route(dict(self.native.active, apply_to_active=True, auto_failover=False))
         self.assertNotIn('auto_failover', self.native.active)
         self.assertEqual(502, self.request(delayed)[0])
+        event = self.post('failover', account_id=source, model='gpt-test-small')['history'][0]
+        self.assertEqual(('auto', 'rejected', self.aid), (event['kind'], event['status'], event['target']))
+        self.assertIn('方案', event['reason'])
         self.assertEqual(502, self.request(self.new_turn(delayed, 'next'))[0])
         self.assertEqual(source, self.chat()['account_id'])
         self.assertEqual(1, len(self.requests))
@@ -285,6 +351,9 @@ class ChatRoutingTests(unittest.TestCase):
         self.send(self.new_turn(next_turn, '实现另一个算法'), self.aid)
         self.assertEqual('gpt-test-large', self.requests[-1][1]['model'])
         self.assertEqual(self.aid, self.chat()['account_id'])
+        history = self.post('failover', account_id=self.aid, model='gpt-test-large')['history']
+        self.assertEqual(['request', 'manual', 'request'], [h['kind'] for h in history])
+        self.assertEqual((plus, self.aid), (history[1]['source'], history[1]['target']))
         latest, moved, direct, tool, first = self.native.status()['sessions']
         self.assertEqual(original, first)
         self.assertEqual(first['account'], moved['account'])  # The two masked names collide.
@@ -353,7 +422,13 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertIsNone(self.chat()['pending'])
         self.assertEqual(502, self.request(deferred)[0])
         self.assertEqual(502, self.request(deferred, path='/switch/v1/responses/compact')[0])
+        tool = dict(deferred, input=deferred['input'] + [{'type': 'function_call_output', 'call_id': 'x', 'output': 'ok'}])
+        self.assertEqual(502, self.request(tool)[0])
         self.assertEqual(1, len(self.requests))
+        history = self.post('failover', account_id=move['source_account_id'], model='gpt-test-small')['history']
+        self.assertEqual(['manual', 'request'], [h['kind'] for h in history])
+        self.assertEqual('rejected', history[0]['status'])
+        self.assertIn('撤销', history[0]['reason'])
         self.send(self.controlled(self.prepare()), move['source_account_id'])
 
     def test_same_turn_without_control_token_cannot_trigger_pending_move(self):
