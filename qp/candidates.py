@@ -208,13 +208,18 @@ def failover_target(config, db, route, previous, group, *, refresh=None, snapsho
         if group == 'regular':
             ids.update(route['regular'])
     now = snapshot_time or ledger.now_utc()
+    source_recovery = None
     for c in config['channels']:
         if c['id'] not in ids or c['account_id'] != source or not c.get('available', True):
             continue
         pool = config['pools'][c['pool_id']]
-        if (pool['kind'] != 'subscription' or not pools.evaluate(
-                db, pool, c['model'], now=now).get('confirmed_depletion')):
+        if pool['kind'] != 'subscription':
             return None
+        verdict = pools.evaluate(db, pool, c['model'], now=now)
+        if not verdict.get('confirmed_depletion'):
+            return None
+        if c['id'] == previous['id']:
+            source_recovery = verdict.get('recover_at')
 
     eligible = _standby_route(route, channels, previous)
     selected, _, options = choose(config, db, eligible, 'primary', live=True, refresh=refresh,
@@ -222,7 +227,18 @@ def failover_target(config, db, route, previous, group, *, refresh=None, snapsho
     if not selected:
         if not options:
             raise SwitchError('model')
-        raise SwitchError('unknown' if any(o['state'] == 'unknown' for o in options) else 'blocked')
+        if any(o['state'] == 'unknown' for o in options):
+            raise SwitchError('unknown')
+        # Each account waits for its last depleted window. Only compare
+        # the original model, and never guess when a reset time is missing.
+        recoveries = [source_recovery, *(o.get('recover_at') for o in options)]
+        if all(recoveries):
+            earliest = min(map(ledger.parse_dt, recoveries))
+            if earliest > (snapshot_time or ledger.now_utc()):
+                local = earliest.astimezone().strftime('%Y-%m-%d %H:%M:%S')
+                raise SwitchError('blocked', '当前和备用订阅的原模型额度均已耗尽。'
+                                  f'预计最早 {local} 有订阅恢复额度，届时请同步确认。')
+        raise SwitchError('blocked')
     return selected
 
 

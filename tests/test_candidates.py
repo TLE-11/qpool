@@ -71,6 +71,28 @@ class CandidateTests(unittest.TestCase):
         self.snapshot('plus', offset=1, exhausted='special')
         self.assertIsNone(target())
 
+    def test_blocked_failover_estimates_recovery_only_with_all_reset_times(self):
+        source = next(c for c in self.config['channels'] if c['id'] == 'plussmall')
+        route = dict(self.route, auto_failover=True)
+
+        def rejection():
+            with self.assertRaises(CollectorError) as error:
+                candidates.failover_target(self.config, self.db, route, source, 'regular')
+            return str(error.exception)
+
+        def local(minutes):
+            return (self.now + timedelta(minutes=minutes)).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+
+        self.snapshot('plus', five=5, week=45, exhausted='five_hour')
+        with self.db.conn as db:
+            db.execute("UPDATE quota_entries SET used_percent=100 WHERE pool_id='plus' AND window_key='seven_day'")
+        self.snapshot('pro', week=30, exhausted='seven_day')
+        self.assertIn(local(30), rejection())
+        self.snapshot('pro', week=60, exhausted='seven_day', offset=1)
+        self.assertIn(local(45), rejection())
+        self.snapshot('pro', exhausted='seven_day', offset=2)
+        self.assertNotIn('预计', rejection())
+
     def test_preflight_uses_dispatch_order_and_only_distinct_subscription_accounts(self):
         import copy
         source = next(c for c in self.config['channels'] if c['id'] == 'plussmall')

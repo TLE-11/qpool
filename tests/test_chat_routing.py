@@ -282,6 +282,13 @@ class ChatRoutingTests(unittest.TestCase):
                          [(r['kind'], r['status']) for r in event['followups']])
         self.assertNotIn('private tool', json.dumps(event))
         self.assertEqual(5, len(self.requests))
+        # Successful compaction cannot settle the tool failure. The next
+        # question must poll even though the stored snapshot still looks good.
+        self.readings.side_effect = TimeoutError()
+        self.assertEqual(502, self.request(self.new_turn(question, 'continue'))[0])
+        self.assertEqual(self.aid, self.chat()['account_id'])
+        self.assertEqual(5, len(self.requests))
+        self.assertIn('刷新失败', self.post('failover', **query)['history'][0]['reason'])
 
     def test_upstream_limit_requires_fresh_evidence_on_next_question(self):
         from dataclasses import replace
@@ -298,10 +305,14 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertEqual(429, self.request(again)[0])
         self.assertEqual('Bearer ' + source, self.requests[-1][2]['Authorization'])
         self.assertEqual(3, len(self.requests))
+        previous_model = self.requests[-1][1]['model']
         self.failure = False
+        self.send(again, source, path='/switch/v1/responses/compact')
+        self.completed_receipts()
         self.readings.return_value = [replace(self.readings.return_value[0], used_percent=100)]
-        self.send(self.new_turn(again, 'continue'), self.aid)
-        self.assertEqual(4, len(self.requests))
+        self.send(self.new_turn(again, '翻译 hello'), self.aid)
+        self.assertEqual(5, len(self.requests))
+        self.assertEqual(previous_model, self.requests[-1][1]['model'])
 
     def test_auto_rechecks_both_accounts_after_adapter_wait(self):
         body, source = self.automatic()
@@ -320,6 +331,27 @@ class ChatRoutingTests(unittest.TestCase):
             self.assertIn('已变化' if account == source else '额度不可用', event['reason'])
             self.exhaust(account, 100 if account == source else 10)
         self.send(question, self.aid)
+
+    def test_retry_success_clears_recheck_but_a_failed_compaction_requires_one(self):
+        body, move, _ = self.subscriptions()
+        source = move['source_account_id']
+        self.native.save_route(dict(self.native.active, apply_to_active=True, auto_failover=True))
+        self.readings.reset_mock()
+        question = self.new_turn(body, 'first attempt')
+        self.failure = True
+        self.assertEqual(429, self.request(question)[0])
+        self.failure = False
+        self.send(question, source)
+        self.send(question, source, path='/switch/v1/responses/compact')
+        next_question = self.new_turn(question, 'continue')
+        self.send(next_question, source)
+        self.readings.assert_not_called()
+
+        self.failure = True
+        self.assertEqual(429, self.request(next_question, path='/switch/v1/responses/compact')[0])
+        self.failure = False
+        self.send(self.new_turn(next_question, 'still available'), source)
+        self.readings.assert_called_once()
 
     def test_auto_does_not_override_pending_manual_move(self):
         _, source = self.automatic(controlled=True)
@@ -643,6 +675,7 @@ class ChatRoutingTests(unittest.TestCase):
 
     def test_truncated_stream_and_compaction_do_not_confirm_a_result(self):
         body, move, _ = self.subscriptions(controlled=True)
+        self.native.save_route(dict(self.native.active, apply_to_active=True, auto_failover=True))
         self.stream_error = 'response.in_progress'  # EOF without a terminal response
         self.send(body, move['source_account_id'])
         self.completed_receipts()
@@ -659,6 +692,9 @@ class ChatRoutingTests(unittest.TestCase):
                          (event['kind'], event['first_status']))
         self.assertEqual(['retry'], [r['kind'] for r in event['followups']])
         self.assertIn('核对', event['action'])
+        self.readings.reset_mock()
+        self.prepare(text='check quota')
+        self.readings.assert_called_once()
 
         # No HTTP response after sending is also indeterminate.
         with patch('qp.gateway.openai_account.connection') as connection:
