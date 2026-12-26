@@ -343,18 +343,24 @@ def install(native, binary=None):
     binary = Path(binary or '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex').resolve()
     if not binary.is_file():
         raise CollectorError('未找到原生 Codex 程序')
-    wrapper = native.root / 'codex-control'
     source = Path(__file__).resolve().parent.parent
-    script = ('#!' + sys.executable + '\nimport sys\nsys.path.insert(0, ' + repr(str(source)) + ')\n'
-              'from qp.control_proxy import main\nmain(' + repr(str(native.root)) + ', ' + repr(str(binary)) + ')\n')
-    atomic(wrapper, script, 0o700)
+    wrapper = native.root / 'codex-control'
     launcher = native.root / 'launch-controlled-codex'
-    script = ('#!' + sys.executable + '\nimport os, subprocess, sys\n'
+    proxy, script = control_scripts(native.root, sys.executable, source, binary)
+    atomic(wrapper, proxy, 0o700)
+    atomic(launcher, script, 0o700)
+    return {'wrapper': str(wrapper), 'launcher': str(launcher), 'initial_reload_required': True}
+
+
+def control_scripts(root, python, source, binary):
+    wrapper = root / 'codex-control'
+    proxy = ('#!' + python + '\nimport sys\nsys.path.insert(0, ' + repr(str(source)) + ')\n'
+             'from qp.control_proxy import main\nmain(' + repr(str(root)) + ', ' + repr(str(binary)) + ')\n')
+    script = ('#!' + python + '\nimport os, subprocess, sys\n'
               'if subprocess.run(["pgrep", "-x", "ChatGPT"], stdout=subprocess.DEVNULL).returncode == 0:\n'
               '    sys.exit("请先退出 ChatGPT/Codex 桌面，再运行此入口；不会中断当前聊天。")\n'
               'os.environ["CODEX_CLI_PATH"] = ' + repr(str(wrapper)) + '\n'
               'os.environ["CODEX_APP_SERVER_FORCE_CLI"] = "1"\n'
               'os.environ.pop("CODEX_APP_SERVER_WS_URL", None)\n'
               'os.execv("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", ["ChatGPT"])\n')
-    atomic(launcher, script, 0o700)
-    return {'wrapper': str(wrapper), 'launcher': str(launcher), 'initial_reload_required': True}
+    return proxy, script

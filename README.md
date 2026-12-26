@@ -53,6 +53,11 @@ python3 -m venv .venv
 
 Open <http://127.0.0.1:8765>.
 
+After an upgrade, run `.venv/bin/qpool doctor` in another terminal to compare
+the CLI, running gateway, login startup files and model sync launcher. It reads
+local files and the loopback health endpoint without starting services, changing
+settings or calling a model. Use `--port` to check a specific local port.
+
 ### Configure your first route
 
 1. In **Accounts and models**, connect an existing Codex login, sign in to
