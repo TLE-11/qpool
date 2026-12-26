@@ -30,6 +30,7 @@ class ChatRoutingTests(unittest.TestCase):
         code, raw = self.request(payload, path='/api/sessions/' + action,
                                  headers={'X-Qpool-Request': '1', 'Authorization': ''})
         self.assertEqual(status, code, raw)
+        return json.loads(raw)
 
     def chat(self):
         self.completed_receipts()
@@ -70,6 +71,71 @@ class ChatRoutingTests(unittest.TestCase):
         self.native.save_route(dict(self.native.active, apply_to_active=True, auto_failover=True))
         self.exhaust(source)
         return body, source
+
+    def test_draft_coverage_and_automatic_targets_are_narrower_than_manual_moves(self):
+        body, move, paid = self.subscriptions()
+        source = move['source_account_id']
+        route = dict(self.native.active, auto_failover=True, apply_to_active=True)
+        draft = {'primary': route['primary'], 'regular': [source+'-gpt-test-small', paid+'-gpt-test-small']}
+
+        def coverage():
+            status, raw = self.request(draft, path='/api/routes/failover', headers={'X-Qpool-Request':'1'})
+            self.assertEqual(200, status, raw)
+            return {m['model']: m['accounts'] for m in json.loads(raw)['models']}
+
+        self.assertEqual({'gpt-test-small': [source], 'gpt-test-large': [source, self.aid]}, coverage())
+        self.assertNotIn('auto_failover', self.native.active)
+
+        def apply():
+            status, raw = self.request(dict(route, **draft), path='/api/routes/apply',
+                                       headers={'X-Qpool-Request':'1'})
+            self.assertEqual(200, status, raw)
+
+        apply()
+        current = dict(account_id=source, model='gpt-test-small')
+        self.assertEqual([self.aid], self.chat()['targets'])
+        excluded = self.post('failover', **current)['options']
+        self.assertEqual([(self.aid, 'excluded')], [(o['account_id'], o['state']) for o in excluded])
+        self.assertIn('未勾选', excluded[0]['reason'])
+        draft['regular'].append(self.small)
+        self.assertEqual([source, self.aid], coverage()['gpt-test-small'])
+        apply()
+        self.assertEqual('selected', self.post('failover', **current)['options'][0]['state'])
+        self.exhaust(source)
+        self.send(self.new_turn(body, '继续'), self.aid)
+        self.assertIn('变更', self.post('failover', **current)['message'])
+
+    def test_preflight_is_read_only_and_observes_quota_unknowns_and_manual_priority(self):
+        from pathlib import Path
+        from qp import profiles
+        _, move, paid = self.subscriptions(controlled=True)
+        current = dict(account_id=move['source_account_id'], model='gpt-test-small')
+        self.assertIn('未开启', self.post('failover', **current)['message'])
+        self.native.save_route(dict(self.native.active, auto_failover=True, apply_to_active=True))
+        self.post('failover', 400, session='bad')
+        self.post('failover', 400, session='0'*16)
+        self.mode('native')
+        self.assertIn('未使用', self.post('failover', **current)['message'])
+        self.mode('qpool')
+        self.exhaust(self.aid)
+        self.assertEqual('blocked', self.post('failover', **current)['options'][0]['state'])
+        with sqlite3.connect(self.native.db_path) as db:
+            db.execute('UPDATE quota_entries SET last_synced_at=NULL WHERE pool_id=?', (self.aid+'-subscription',))
+        files = [self.native.path, profiles.config_path(), Path(self.native.receipt_path), self.native.db_path]
+        before = [p.read_bytes() for p in files]
+        with patch.object(self.native, 'refresh') as refresh, patch.object(profiles, 'credentials') as creds:
+            result = self.post('failover', **current)
+            refresh.assert_not_called()
+            creds.assert_not_called()
+        self.assertEqual([(self.aid, 'unknown')], [(o['account_id'], o['state']) for o in result['options']])
+        self.assertNotIn(paid, json.dumps(result))
+        self.assertNotIn('synthetic', json.dumps(result))
+        self.assertEqual(before, [p.read_bytes() for p in files])
+        self.assertEqual(1, len(self.requests))
+        self.native.refresh(self.aid)
+        self.post('migrate', **move)
+        self.assertIn('手动', self.post('failover', **current)['message'])
+        self.assertEqual(self.aid, self.chat()['pending'])
 
     def test_automatic_switch_sticks_until_next_depletion_and_keeps_history(self):
         body, source = self.automatic()

@@ -58,12 +58,20 @@
   <section class="chat-binding">
     <h3>qpool 执行账号</h3>
     <p id="chat-binding"></p>
+    <section class="failover-check" aria-labelledby="chat-check-title">
+      <div class="check-head">
+        <h4 id="chat-check-title">自动切换预检</h4>
+        <button type="button" id="check-again" class="chat-link">重新检查</button>
+      </div>
+      <div id="chat-check" role="status"></div>
+      <p class="hint">按本地记录试算，不会切换账号或刷新额度。实际执行时还需核对登录和模型。手动切换的候选可能不同。</p>
+    </section>
     <div id="chat-pending" hidden>
       <p id="chat-pending-detail"></p>
       <button id="cancel-migration" class="secondary" type="button">撤销待生效的切换</button>
     </div>
     <form id="chat-migration" hidden>
-      <label for="chat-target">切换到另一个订阅</label>
+      <label for="chat-target">手动切换到另一个订阅</label>
       <select id="chat-target" required></select>
       <p class="hint">下次在 qpool 模式下发起新提问时切换，首次沿用原模型。不会重放当前请求，也不会更改 Codex 登录。</p>
       <label class="consent"><input id="chat-consent" type="checkbox" required>确认将本聊天的历史上下文发送给所选订阅账号。</label>
@@ -84,7 +92,11 @@
   <div class="model-columns"><div id="regular-column"><h3>常规模型</h3><p>需求明确、可按已有方式完成的任务</p><div id="regular-models" class="model-picker"></div></div><div><h3>主力模型</h3><p>复杂任务，以及判断不明确的任务</p><div id="primary-models" class="model-picker"></div></div></div><label class="consent"><input id="route-allow-api" type="checkbox">允许此方案使用 API 计费模型（订阅额度优先）</label>
   <label class="consent"><input id="auto-failover" type="checkbox" aria-describedby="failover-hint">额度耗尽时自动切换订阅账号</label>
   <p class="hint" id="failover-hint">开启即允许本方案下的聊天将历史上下文发送给主力组中其他已选订阅账号。仅在新提问时切换，目标账号须已选中原模型。不会转到付费 API，也不会重发中断的请求。</p>
-  <p class="hint" id="failover-accounts" hidden></p>
+  <section class="failover-check" id="route-check" hidden aria-labelledby="coverage-title">
+    <div class="check-head"><h4 id="coverage-title">备用模型检查</h4><span id="coverage-count"></span></div>
+    <p class="hint" id="failover-accounts"></p>
+    <div id="coverage-list" role="status"></div>
+  </section>
   <section class="route-preview">
     <h3>预览新会话</h3>
     <p class="hint">按当前配置和本地额度记录试算。预览不会调用模型、刷新额度或保存方案。</p>

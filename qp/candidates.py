@@ -111,6 +111,78 @@ def choose(config, db, route, group, *, bound_account=None, manual_model=None, r
     return selected, '' if selected else error, options
 
 
+def _subscription_channels(config, route):
+    """Selected native subscriptions with a primary model, in dispatch order."""
+    primary = primary_accounts(config, route)
+    by_id = {c['id']: c for c in config['channels']}
+    selected = []
+    for cid in route['primary'] + route['regular']:
+        channel = by_id.get(cid)
+        if not channel or channel.get('type') != 'native' or not channel.get('available', True):
+            continue
+        aid = channel['account_id']
+        if (aid in primary and config['accounts'][aid]['agent'] == 'codex'
+                and config['pools'][channel['pool_id']]['kind'] == 'subscription'):
+            selected.append(channel)
+    return selected
+
+
+def failover_coverage(config, draft):
+    """Check incomplete editor selections without validating or saving a route."""
+    for group in ('primary', 'regular'):
+        ids = draft.get(group)
+        if not isinstance(ids, list) or any(not isinstance(cid, str) for cid in ids):
+            raise CollectorError('请选择要检查的模型')
+    models = {}
+    for channel in _subscription_channels(config, draft):
+        models.setdefault(channel['model'], {})[channel['account_id']] = None
+    return {'models': [{'model': model, 'accounts': list(owners)} for model, owners in models.items()]}
+
+
+def _standby_route(route, channels, previous):
+    targets = [c['id'] for c in channels if c['model'] == previous['model']
+               and c['account_id'] != previous['account_id']]
+    return dict(route, primary=targets, regular=[], allow_api=False)
+
+
+def preview_failover(config, db, route, previous):
+    """Assume source exhaustion, without assuming what the next user will ask."""
+    channels = _subscription_channels(config, route)
+    if previous not in channels:
+        return {'message': '当前绑定的订阅或模型已不在可用范围，请检查主力组和原模型。', 'options': []}
+    standby = _standby_route(route, channels, previous)
+    now = ledger.now_utc()
+    selected, _, options = choose(config, db, standby, 'primary', snapshot_time=now)
+    # Explain missing channels separately. A manual move can use a catalog
+    # model even when that model was never selected for automatic failover.
+    source, model = previous['account_id'], previous['model']
+    listed = {o['account_id'] for o in options}
+    catalog = {}
+    for c in config['channels']:
+        if c.get('type') == 'native' and c['model'] == model:
+            catalog.setdefault(c['account_id'], []).append(c)
+    active = {c['account_id'] for c in channels}
+    by_id = {c['id']: c for c in config['channels']}
+    members = dict.fromkeys(by_id[cid]['account_id'] for cid in route['primary'] + route['regular']
+                            if cid in by_id)
+    for aid in members:
+        if aid == source or aid in listed or config['accounts'][aid]['agent'] != 'codex':
+            continue
+        if aid not in active:
+            why = '该账号在主力组没有可用的订阅模型'
+        elif aid not in catalog:
+            why = '模型目录中没有原模型'
+        elif not any(c.get('available', True) for c in catalog[aid]):
+            why = '原模型已不可用，请同步模型目录'
+        else:
+            why = '方案中未勾选此账号的原模型'
+        options.append(dict(account_id=aid, model=model, state='excluded', reason=why))
+    message = '假设当前订阅额度耗尽，以下是原模型的备用顺序。' if selected else '按本地记录，暂无可接手的订阅。'
+    if not options:
+        message = '方案中没有其他订阅账号，请在主力组补选。'
+    return dict(message=message, options=options)
+
+
 def failover_target(config, db, route, previous, group, *, refresh=None, snapshot_time=None):
     """Keep the original model. Only exhausted subscriptions may transfer history."""
     if isinstance(db, sqlite3.Connection):
@@ -118,11 +190,8 @@ def failover_target(config, db, route, previous, group, *, refresh=None, snapsho
     if route.get('auto_failover') is not True:
         return None
     source = previous['account_id']
-    primary = primary_accounts(config, route)
-    by_id = {c['id']: c for c in config['channels']}
-    ordered = route['primary'] + route['regular']
-    if (source not in primary or previous['id'] not in ordered or by_id.get(previous['id']) != previous
-            or not previous.get('available', True) or config['accounts'][source]['agent'] != 'codex'):
+    channels = _subscription_channels(config, route)
+    if previous not in channels:
         return None
     # A model-specific limit must not mask a usable fallback on this account.
     ids = {previous['id']}
@@ -131,26 +200,15 @@ def failover_target(config, db, route, previous, group, *, refresh=None, snapsho
         if group == 'regular':
             ids.update(route['regular'])
     now = snapshot_time or ledger.now_utc()
-    for cid in ids:
-        c = by_id.get(cid)
-        if not c or c['account_id'] != source or not c.get('available', True):
+    for c in config['channels']:
+        if c['id'] not in ids or c['account_id'] != source or not c.get('available', True):
             continue
         pool = config['pools'][c['pool_id']]
         if (pool['kind'] != 'subscription' or not pools.evaluate(
                 db, pool, c['model'], now=now).get('confirmed_depletion')):
             return None
 
-    # Keep the route's subscription order and reset policy, excluding even
-    # explicitly paid API channels. Only models selected in this route qualify.
-    targets = []
-    for cid in ordered:
-        c = by_id.get(cid)
-        if c and c['model'] == previous['model'] and c['account_id'] != source:
-            aid = c['account_id']
-            if (aid in primary and config['accounts'][aid]['agent'] == 'codex'
-                    and config['pools'][c['pool_id']]['kind'] == 'subscription'):
-                targets.append(cid)
-    eligible = dict(route, primary=targets, regular=[], allow_api=False)
+    eligible = _standby_route(route, channels, previous)
     selected, _, _ = choose(config, db, eligible, 'primary', live=True, refresh=refresh,
                             snapshot_time=snapshot_time)
     if not selected:
