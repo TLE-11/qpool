@@ -71,6 +71,33 @@ class CandidateTests(unittest.TestCase):
         self.snapshot('plus', offset=1, exhausted='special')
         self.assertIsNone(target())
 
+    def test_preflight_uses_dispatch_order_and_only_distinct_subscription_accounts(self):
+        import copy
+        source = next(c for c in self.config['channels'] if c['id'] == 'plussmall')
+        # A third account lets the two ordering strategies disagree.
+        third = copy.deepcopy(self.raw['accounts'][-1])
+        third.update(id='other')
+        third['source']['expected_subject'] = 'private-other'
+        third['pools'][0]['id'] = 'other'
+        self.raw['accounts'].append(third)
+        for model in ('small', 'large'):
+            self.raw['channels'].append(dict(source, id='other'+model, model=model, account_id='other', pool_id='other'))
+        self.config = profiles.load(self.raw)
+        pools.register(self.db, self.config)
+        self.snapshot('plus', exhausted='five_hour')
+        self.snapshot('pro', five=55)
+        self.snapshot('other', five=10)
+        route = dict(self.route, auto_failover=True)
+        route['primary'].append('otherlarge')
+        route['regular'].append('othersmall')
+        for strategy, first in [('ordered', 'pro'), ('earliest_reset', 'other')]:
+            route['account_strategy'] = strategy
+            options = candidates.preview_failover(self.config, self.db, route, source)['options']
+            self.assertEqual({'pro', 'other'}, {o['account_id'] for o in options})
+            self.assertEqual((first, 'selected'), (options[0]['account_id'], options[0]['state']))
+            actual = candidates.failover_target(self.config, self.db, route, source, 'regular')
+            self.assertEqual(first, actual['account_id'])
+
     def test_preview_ranks_accounts_using_only_selected_models_limit_windows(self):
         self.snapshot('plus', five=60, week=90, special=10)
         self.snapshot('pro', five=120, week=20)

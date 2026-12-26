@@ -26,6 +26,14 @@ progress{appearance:none;width:100%;height:5px;border:0;border-radius:6px;backgr
 .preview-option .badge{flex-shrink:0;min-width:66px;justify-content:center}
 .preview-option strong{font-weight:550;line-height:1.8}
 .preview-option p{margin:2px 0 0}
+.failover-check{margin-top:14px;padding:15px 17px;border:1px solid var(--border);border-radius:10px;background:#f8faf7;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
+.check-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.check-head h4{font-size:14px;margin:0}
+.check-head .chat-link{padding:4px 0;font-weight:550}
+.failover-check p{margin:6px 0 0;color:#506355}
+.failover-check .preview-option{padding:10px 0;gap:10px;border-bottom:1px solid var(--border)}
+.failover-check .preview-option p{margin:0}
+.failover-check .preview-option>div{min-width:0}
 #chat-dialog{width:570px}
 #note-dialog{width:480px}
 .account-top h3,#note-account,.receipt-account{overflow-wrap:anywhere}

@@ -138,8 +138,8 @@ function openChat(session){
     select.append(new Option(label,id));
   }
   if(session)select.value=session;
-  showChat();
   $('chat-dialog').showModal();
+  showChat();
 }
 function showChat(){
   const chat=editingChats[$('chat-session').value],target=$('chat-target');
@@ -155,7 +155,34 @@ function showChat(){
   target.replaceChildren();
   for(const id of chat.targets)target.append(new Option(accountLabel(id),id));
   $('chat-migration').hidden=!!chat.pending||!chat.account_id||!chat.targets.length;
-  if(chat.account_id&&!chat.pending&&!chat.targets.length)$('chat-binding').textContent+=' · 暂无可切换的订阅';
+  if(chat.account_id&&!chat.pending&&!chat.targets.length)$('chat-binding').textContent+=' · 暂无手动切换目标';
+  checkChat();
+}
+
+let chatCheckVersion=0;
+$('check-again').onclick=checkChat;
+async function checkChat(){
+  const session=$('chat-session').value,chat=editingChats[session];
+  const result=$('chat-check'),version=++chatCheckVersion;
+  const current=()=>version===chatCheckVersion&&$('chat-dialog').open;
+  result.textContent='正在读取本地记录…';
+  try{
+    const {message,options}=await api('/api/sessions/failover',{
+      session,account_id:chat.account_id,model:chat.model
+    });
+    if(!current())return;
+    result.replaceChildren(el('p',message));
+    const labels={selected:'预计首选',available:'可备用',blocked:'不可用',excluded:'未匹配',unknown:'待确认'};
+    for(const option of options){
+      const {account_id,state:status,reason,resets_at}=option;
+      const detail=[reason,resets_at?'下次重置 '+date(resets_at):''].filter(Boolean).join(' · ');
+      result.append(add(el('div',null,'preview-option'),
+        badge(labels[status],['selected','available'].includes(status)?'good':'warn'),
+        add(el('div'),el('strong',accountLabel(account_id)),el('p',detail,'hint'))));
+    }
+  }catch(error){
+    if(current())result.textContent='未能完成预检。'+error.message;
+  }
 }
 $('manage-chat').onclick=()=>openChat();
 $('chat-session').onchange=showChat;
@@ -231,13 +258,47 @@ function openRoute(route=null){
   $('route-dialog').showModal();
 }
 
+let coverageVersion=0,coverageTimer;
 function showFailoverAccounts(){
-  const summary=$('failover-accounts');
-  summary.hidden=!$('auto-failover').checked;
+  const panel=$('route-check'),version=++coverageVersion;
+  clearTimeout(coverageTimer);
+  panel.hidden=!$('auto-failover').checked;
+  if(panel.hidden)return;
   const selected=new Set(selectedGroups.primary);
   const ids=new Set(channels().filter(c=>selected.has(c.id)).map(c=>c.account_id));
   const labels=state.accounts.filter(a=>a.agent==='codex'&&ids.has(a.id)).map(a=>accountLabel(a.id));
-  summary.textContent=labels.length<2?'请在主力组选择至少两个订阅账号。':'可共享历史的订阅账号包括 '+labels.join('、');
+  const list=$('coverage-list'),count=$('coverage-count');
+  count.replaceChildren();
+  list.replaceChildren();
+  $('failover-accounts').textContent=labels.length<2?'请在主力组选择至少两个订阅账号。':'可共享历史的订阅账号包括 '+labels.join('、');
+  if(labels.length<2)return;
+
+  const current=()=>version===coverageVersion&&$('route-dialog').open;
+  list.textContent='正在检查模型…';
+  coverageTimer=setTimeout(async()=>{
+    if(!current())return;
+    try{
+      const {primary,regular}=modelGroups();
+      const {models}=await api('/api/routes/failover',{primary,regular});
+      if(!current())return;
+      const gaps=models.filter(m=>m.accounts.length===1);
+      list.replaceChildren();
+      if(!models.length){
+        list.textContent='没有可检查的订阅模型，请核对模型目录。';
+        return;
+      }
+      count.append(badge((models.length-gaps.length)+' / '+models.length+' 有备用',gaps.length?'warn':'good'));
+      for(const {model,accounts} of gaps){
+        list.append(add(el('div',null,'preview-option'),badge('缺备用','warn'),
+          add(el('div'),el('strong',model),el('p','仅 '+accountLabel(accounts[0])+' 已选','hint'))));
+      }
+      list.append(el('p',gaps.length
+        ?'可在主力组的另一个订阅账号下勾选同款模型。缺少备用的模型仍可保存，额度耗尽时无法自动切换。'
+        :'每个模型均有其他订阅可选。这里只检查配置，不检查实时额度。','hint'));
+    }catch(error){
+      if(current())list.textContent='未能检查备用模型。'+error.message;
+    }
+  },150);
 }
 $('auto-failover').onchange=showFailoverAccounts;
 
@@ -322,6 +383,7 @@ function renderPickers(){
 function updateMode(){
   const mode=document.querySelector('[name="route-mode"]:checked').value,fixed=mode==='fixed';
   $('regular-column').hidden=fixed;
+  showFailoverAccounts();
   $('decision-config').hidden=mode!=='model';
   $('local-preview').hidden=mode!=='local';
   $('preview-task').disabled=mode!=='local';
@@ -340,12 +402,16 @@ function routeChanged(){
   $('route-preview-result').replaceChildren();
 }
 
-function routeData(){
+function modelGroups(){
   const mode=document.querySelector('[name="route-mode"]:checked').value;
-  const data={id:editingRoute,name:$('route-name').value,mode,allow_api:$('route-allow-api').checked,
+  return {mode,regular:mode==='fixed'?[]:selectedGroups.regular,primary:selectedGroups.primary};
+}
+
+function routeData(){
+  const data={id:editingRoute,name:$('route-name').value,allow_api:$('route-allow-api').checked,
     account_strategy:$('account-strategy').value,auto_failover:$('auto-failover').checked,
-    regular:mode==='fixed'?[]:selectedGroups.regular,primary:selectedGroups.primary};
-  if(mode==='model')data.decision=decisionData();
+    ...modelGroups()};
+  if(data.mode==='model')data.decision=decisionData();
   return data;
 }
 

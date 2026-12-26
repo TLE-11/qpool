@@ -9,7 +9,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import analytics, ledger, pools, profiles, routing, desktop, chat_routing
+from . import analytics, candidates, ledger, pools, profiles, routing, desktop, chat_routing
 from .native import Native
 from .collectors.base import CollectorError
 from .db import Database, default_db_path
@@ -251,6 +251,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = app.native.connect_api(data)
             elif path == "/api/models/sync":
                 result = app.native.sync_models(data.get('account_id'))
+            elif path == "/api/routes/failover":
+                result = candidates.failover_coverage(profiles.load(), data)
+            elif path == "/api/sessions/failover":
+                result = chat_routing.preview_failover(app.native, data)
             elif path == "/api/routes/preview":
                 result = app.native.preview_route(data)
             elif path == "/api/routes/save":

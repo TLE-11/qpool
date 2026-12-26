@@ -1,5 +1,7 @@
 """Desktop chat settings. The Codex login and approval identity never move."""
+from contextlib import closing
 import json
+import sqlite3
 from pathlib import Path
 import re
 
@@ -43,6 +45,57 @@ def set_mode(native, data):
 def effective_mode(db, sid, state):
     row = db.execute('SELECT mode FROM chat_modes WHERE session=?', (sid,)).fetchone()
     return row['mode'] if row else state['switch_mode']
+
+
+def preview_failover(native, data):
+    """Look up only the selected chat. No credentials, live polling or binding changes."""
+    from .native import digest
+    sid = session_id(data)
+
+    def unavailable(message):
+        return {'message': message, 'options': []}
+
+    route = native.active
+    if not route or not native.grant:
+        return unavailable('没有启用中的 qpool 方案。')
+    if route.get('auto_failover') is not True:
+        return unavailable('当前方案未开启自动切换订阅。')
+    uri = Path(native.receipt_path).resolve().as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("""
+            SELECT d.subject, m.mode, l.route AS legacy_route, s.route,
+                   COALESCE(l.binding, s.binding) AS binding, p.state
+            FROM (SELECT ? AS session) c LEFT JOIN desktop_turns d USING(session)
+            LEFT JOIN chat_modes m USING(session) LEFT JOIN legacy_bindings l USING(session)
+            LEFT JOIN session_bindings s USING(session) LEFT JOIN legacy_migrations p USING(session)
+            WHERE d.session IS NOT NULL OR l.session IS NOT NULL""", (sid,)).fetchone()
+    if not row:
+        raise CollectorError('找不到可管理的聊天，请刷新列表')
+    if not row['binding']:
+        return unavailable('此聊天尚未绑定 qpool 执行账号。')
+    if row['state'] == 'pending':
+        return unavailable('已有手动切换安排，自动切换暂不生效。')
+    if row['subject']:
+        state = desktop.read_state(native.root) or {}
+        if (row['mode'] or state.get('switch_mode')) != 'qpool':
+            return unavailable('当前聊天未使用 qpool 路由，自动切换暂不生效。')
+    revision = digest(json.dumps(route, sort_keys=True))
+    if row['legacy_route'] != route['id'] and row['route'] != revision:
+        return unavailable('聊天绑定的方案与当前方案不同，请检查原方案。')
+    binding = json.loads(row['binding'])
+    if type(binding.get('user_count')) is not int:
+        return unavailable('旧绑定缺少轮次信息，无法确认自动切换条件。')
+    previous = binding['channel']
+    if previous['account_id'] != data.get('account_id') or previous['model'] != data.get('model'):
+        return unavailable('执行账号或模型已变更，请刷新聊天列表后重试。')
+    config = profiles.load()
+    if config['accounts'].get(previous['account_id'], {}).get('agent') == 'openai_api':
+        return unavailable('此聊天已绑定付费 API，不能自动切换订阅。')
+    with closing(sqlite3.connect(native.db_path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
+        return candidates.preview_failover(config, db, route, previous)
 
 
 def chat_status(db, route, migrations):

@@ -125,6 +125,12 @@ uses the original model on an eligible subscription. The chat stays there
 when the first account recovers. Unknown quota cannot trigger this switch.
 Automatic switching never transfers an existing chat to a paid API.
 
+The route editor flags models with no second eligible subscription. The warning
+does not block saving. In **会话与用量 → 管理聊天**, the automatic failover
+preview ranks backups for the current model assuming the source is exhausted.
+It explains missing selections and unavailable or stale quotas using local
+records, without polling providers, calling a model, or switching accounts.
+
 In **会话与用量 → 管理聊天**, a connected desktop chat can follow the global
 mode or use native or qpool routing independently. You can also explicitly
 schedule a change to another subscription on the route that supports the same
