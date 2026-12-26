@@ -28,6 +28,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from . import ledger, pools, profiles, routing, decisions, openai_account, model_catalog, desktop, candidates, chat_routing
+from . import switch_history
 from .collectors import codex
 from .collectors.base import CollectorError
 from .db import Database
@@ -237,7 +238,7 @@ class Native:
                decision TEXT, status TEXT, started REAL, duration REAL, input_tokens INTEGER,
                output_tokens INTEGER, error TEXT, actual_model TEXT)''')
             columns = {r['name'] for r in conn.execute('PRAGMA table_info(requests)')}
-            for name in ('decision_id', 'entry_mode', 'account_id', 'account_policy',
+            for name in ('model', 'decision_id', 'entry_mode', 'account_id', 'account_policy',
                          'account_agent', 'task_id', 'model_group', 'requested_group'):
                 if name not in columns:
                     conn.execute(f'ALTER TABLE requests ADD COLUMN {name} TEXT')
@@ -263,6 +264,11 @@ class Native:
                 conn.execute('ALTER TABLE control_preferences ADD COLUMN actual_effort TEXT')
             conn.execute('''CREATE TABLE IF NOT EXISTS decisions
                 (id TEXT PRIMARY KEY, created REAL, route TEXT, session TEXT, scope TEXT, detail TEXT)''')
+            conn.execute('''CREATE TABLE IF NOT EXISTS switch_events
+                (session TEXT NOT NULL, at REAL NOT NULL, kind TEXT NOT NULL, source TEXT,
+                 target TEXT, model TEXT NOT NULL, request_id TEXT UNIQUE, refusal TEXT,
+                 CHECK ((request_id IS NULL) != (refusal IS NULL)))''')
+            conn.execute('CREATE INDEX IF NOT EXISTS switches_by_chat ON switch_events(session, at)')
             conn.execute('CREATE INDEX IF NOT EXISTS requests_session ON requests(session)')
             conn.execute('CREATE INDEX IF NOT EXISTS requests_started ON requests(started DESC)')
             conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS requests_task ON requests(task_id) WHERE task_id IS NOT NULL')
@@ -790,6 +796,11 @@ class Native:
         active = self.active
         with self.receipts() as conn:
             rows = [dict(row) for row in conn.execute('SELECT * FROM requests ORDER BY started DESC LIMIT 100')]
+            # Old streams could fail after a successful move. The old text
+            # contradicted the recorded account policy. Leave stored rows intact.
+            for row in rows:
+                if row.get('error') == '上游生成失败；未自动切换账号或重放':
+                    row['error'] = '上游生成失败，qpool 未自动重发本次请求'
             notes = dict(conn.execute('SELECT account_id,note FROM account_notes'))
             migrations = {row['session']: dict(row) for row in conn.execute(
                 "SELECT session,target,state FROM legacy_migrations WHERE state='pending'")}
@@ -976,7 +987,7 @@ class Native:
                                   WHERE session=? AND state='pending' AND target=? AND created=?""",
                                (sid, moved['channel']['account_id'], created))
         if changed.rowcount != 1:
-            raise CollectorError('迁移计划已撤销或变更，未切换账号')
+            raise switch_history.SwitchError('cancelled', '迁移计划已撤销或变更，未切换账号')
         payload = json.dumps(moved)
         legacy = conn.execute('UPDATE legacy_bindings SET binding=? WHERE session=?', (payload, sid))
         current = conn.execute('UPDATE session_bindings SET binding=? WHERE session=?', (payload, sid))
@@ -993,7 +1004,7 @@ class Native:
         if (not saved or not saved['binding'] or saved['route'] != (route['id'] if legacy_account else revision)
                 or ('account' in saved.keys() and saved['account'] != legacy_account)
                 or (prior and (prior['state'] != 'selected' or prior['route'] != revision))):
-            raise CollectorError('会话绑定或手动切换计划已变化，未自动切换')
+            raise switch_history.SwitchError('changed', '会话绑定或手动切换计划已变化，未自动切换')
         previous = json.loads(saved['binding'])
         source = previous['channel']['account_id']
         # Older control bindings stored a plan token instead of the actual
@@ -1015,7 +1026,7 @@ class Native:
             selected = candidates.failover_target(config, quota, route, previous['channel'],
                                                   intent['group'], snapshot_time=ledger.now_utc())
         if selected != target or self.active != route:
-            raise CollectorError('订阅额度或可用模型已变化，未自动切换，请重新提问')
+            raise switch_history.SwitchError('changed', '订阅额度或可用模型已变化，未自动切换，请重新提问')
         conn.execute('INSERT OR REPLACE INTO legacy_migrations VALUES (?,?,?,?,?,?,?,?)',
                      (sid, legacy_account or source, target['account_id'], revision, saved['binding'],
                       previous['user_count'], 'selected', time.time()))
@@ -1176,8 +1187,14 @@ class Native:
                 if manual and requested != binding['channel']['model']:
                     raise CollectorError('首次迁移需保持原模型，请勿同时更换模型')
                 config = profiles.load()
-                channel = self.migration_channel(config, route, migration['target'], binding['channel']['model'])
-                self.validate_migration_target(channel, check_adapter=not defer_migration)
+                try:
+                    channel = self.migration_channel(config, route, migration['target'], binding['channel']['model'])
+                    self.validate_migration_target(channel, check_adapter=not defer_migration)
+                except CollectorError as exc:
+                    switch_history.rejected(self, sid, 'manual', binding['channel']['model'],
+                                            exc, source=binding['channel']['account_id'],
+                                            target=migration['target'])
+                    raise
                 moved = dict(binding, turn=turn, user_count=len(users), channel=channel,
                              task_id=secrets.token_hex(12), model_group='retained', requested_group=None,
                              decision='已授权原地迁移：保留历史与原模型，执行账号切至目标订阅', decision_id=None)
@@ -1247,7 +1264,11 @@ class Native:
                                            AND COALESCE(entry_mode,'qpool')!='native'
                                            ORDER BY rowid DESC LIMIT 1''', (sid, bound)).fetchone()
                 if last and last['status'] in ('failed', 'interrupted'):
-                    self.refresh(bound)
+                    try:
+                        self.refresh(bound)
+                    except CollectorError:
+                        switch_history.rejected(self, sid, 'auto', binding['channel']['model'], 'refresh', source=bound)
+                        raise
             db = Database(self.db_path)
             try:
                 selected, error, _ = candidates.choose(
@@ -1256,19 +1277,26 @@ class Native:
                     manual_model=requested if manual else None, refresh=self.refresh)
                 if not selected and may_switch:
                     scope = 'manual' if manual else group
-                    target = candidates.failover_target(config, db, route, binding['channel'], scope,
-                                                        refresh=self.refresh)
-                    if target:
+                    target = None
+                    try:
+                        target = candidates.failover_target(config, db, route, binding['channel'], scope,
+                                                            refresh=self.refresh)
+                        if not target:
+                            raise switch_history.SwitchError('source', error)
                         profiles.credentials(config['accounts'][bound], codex)
                         self.validate_migration_target(target, check_adapter=False)
-                        # A prepared plan may never run. Keep the move provisional
-                        # until the gateway admits the first generation request.
-                        return dict(turn=turn, user_count=len(users), channel=target, route=route['name'],
-                                    task_id=secrets.token_hex(12), model_group='retained', requested_group=None,
-                                    decision='订阅额度已耗尽，自动切换账号并沿用原模型',
-                                    decision_id=judgment['id'] if judgment else None,
-                                    auto_move={'source': digest(json.dumps(binding, sort_keys=True)),
-                                               'group': scope}), sid
+                    except CollectorError as exc:
+                        switch_history.rejected(self, sid, 'auto', binding['channel']['model'],
+                                                exc, source=bound,
+                                                target=target and target['account_id'])
+                        raise
+                    # Preparation is not a move. Record success only on dispatch.
+                    return dict(turn=turn, user_count=len(users), channel=target, route=route['name'],
+                                task_id=secrets.token_hex(12), model_group='retained', requested_group=None,
+                                decision='订阅额度已耗尽，自动切换账号并沿用原模型',
+                                decision_id=judgment['id'] if judgment else None,
+                                auto_move={'source': digest(json.dumps(binding, sort_keys=True)),
+                                           'group': scope}), sid
             finally:
                 db.close()
             if selected is None:
@@ -1348,7 +1376,7 @@ class Native:
                 self.refresh(channel['account_id'], deadline=deadline)
                 result = pools.evaluate(db, pool, channel['model'])
             if result['state'] != 'ready':
-                raise CollectorError("会话绑定账号的额度不可用，请同步额度或新建会话")
+                raise switch_history.SwitchError('quota', '会话绑定账号的额度不可用，请同步额度或新建会话')
         finally:
             db.close()
 

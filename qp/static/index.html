@@ -56,13 +56,17 @@
     <p class="hint">下一次提问生效。切到原生时使用 Codex 当前登录，qpool 的订阅绑定会保留。</p>
   </section>
   <section class="chat-binding">
-    <h3>qpool 执行账号</h3>
+    <div class="check-head">
+      <h3>qpool 执行账号</h3>
+      <button type="button" id="check-again" class="chat-link" aria-controls="chat-history chat-check">重新检查</button>
+    </div>
     <p id="chat-binding"></p>
+    <section id="chat-history" hidden aria-labelledby="chat-history-title">
+      <h4 id="chat-history-title">近期切换与执行</h4>
+      <div id="history-list"></div>
+    </section>
     <section class="failover-check" aria-labelledby="chat-check-title">
-      <div class="check-head">
-        <h4 id="chat-check-title">自动切换预检</h4>
-        <button type="button" id="check-again" class="chat-link">重新检查</button>
-      </div>
+      <h4 id="chat-check-title">自动切换预检</h4>
       <div id="chat-check" role="status"></div>
       <p class="hint">按本地记录试算，不会切换账号或刷新额度。实际执行时还需核对登录和模型。手动切换的候选可能不同。</p>
     </section>

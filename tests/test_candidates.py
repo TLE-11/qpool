@@ -114,6 +114,34 @@ class CandidateTests(unittest.TestCase):
         del self.route['account_strategy']
         self.assertEqual('plussmall', choose(self.config, self.db, self.route, 'regular')[0]['id'])
 
+    def test_failover_recovery_waits_for_all_depleted_windows_and_requires_fresh_evidence(self):
+        source = next(c for c in self.config['channels'] if c['id'] == 'plussmall')
+
+        def standby():
+            return candidates.preview_failover(self.config, self.db, self.route, source)['options'][0]
+
+        self.snapshot('pro', five=10, week=45, special=90, exhausted='five_hour')
+        self.assertEqual(ledger.iso(self.now + timedelta(minutes=10)), standby()['recover_at'])
+        self.snapshot('pro', five=10, week=45, special=90, exhausted='seven_day', offset=1)
+        recovery = ledger.iso(self.now + timedelta(minutes=45))
+        self.assertEqual(recovery, standby()['recover_at'])  # earlier reset is a healthy window
+        with self.db.conn as db:
+            db.execute("UPDATE quota_entries SET used_percent=100 WHERE pool_id='pro'")
+        row = standby()
+        self.assertEqual(('blocked', None, recovery), (row['state'], row['resets_at'], row['recover_at']))
+        self.assertIn('5 小时', row['reason'])
+        self.assertIn('每周', row['reason'])
+        with self.db.conn as db:
+            db.execute("UPDATE quota_entries SET resets_at=NULL WHERE pool_id='pro' AND window_key='five_hour'")
+        self.assertIsNone(standby()['recover_at'])
+        with self.db.conn as db:
+            db.execute("UPDATE quota_entries SET last_synced_at=NULL WHERE pool_id='pro' AND window_key='five_hour'")
+        self.assertIsNone(standby()['recover_at'])
+        self.assertIn('同步', standby()['reason'])
+        self.snapshot('pro', five=10, week=45, exhausted='seven_day', offset=2)
+        self.config['pools']['pro']['expires_at'] = ledger.iso(self.now + timedelta(minutes=30))
+        self.assertIsNone(standby()['recover_at'])
+
     def test_missing_reset_follows_known_reset_and_ties_keep_route_order(self):
         self.snapshot('plus')
         self.snapshot('pro', five=30)

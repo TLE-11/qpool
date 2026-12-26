@@ -130,6 +130,13 @@ does not block saving. In **会话与用量 → 管理聊天**, the automatic fa
 preview ranks backups for the current model assuming the source is exhausted.
 It explains missing selections and unavailable or stale quotas using local
 records, without polling providers, calling a model, or switching accounts.
+If several limits are depleted, the estimated recovery time waits for the last
+of their known resets. No estimate is shown if any required reset is unknown.
+
+**近期切换与执行** separates subscription changes from generation results.
+A failed response after a switch leaves the chat on the new account. The
+gateway does not replay the request. Rejections before dispatch include a
+reason and a suggested next step and do not count toward model usage.
 
 In **会话与用量 → 管理聊天**, a connected desktop chat can follow the global
 mode or use native or qpool routing independently. You can also explicitly

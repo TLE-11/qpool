@@ -47,6 +47,8 @@ class NativeTests(unittest.TestCase):
                 events = [{'type':'response.output_text.delta','delta':'ok'},
                           {'type':'response.completed','response':{'model':body['model'],'status':'completed',
                            'usage':'invalid' if outer.bad_usage else {'input_tokens':19,'output_tokens':2}}}]
+                if getattr(outer, 'stream_error', None):
+                    events[-1] = {'type': outer.stream_error, 'message': 'secret upstream detail'}
                 for event in events:
                     self.wfile.write(('data: '+json.dumps(event)+'\n\n').encode())
             def log_message(self, *args): pass

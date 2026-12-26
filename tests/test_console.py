@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from qp import cli, executors, ledger, pools, profiles, routing, tasks, web
+from qp import cli, executors, ledger, pools, profiles, routing, switch_history, tasks, web
 from qp.db import Database
 
 
@@ -286,6 +286,7 @@ class ConsoleTests(Fixture):
             try:
                 with native.receipts() as db:
                     db.execute("INSERT INTO legacy_migrations VALUES ('chat','a','b','route','{}',1,'selected',2)")
+                    self.assertEqual([], switch_history.recent(db, 'chat'))
                     for table, column in [('requests', 'started'), ('decisions', 'created')]:
                         query = f'SELECT * FROM {table} ORDER BY {column} DESC LIMIT 100'
                         plan = [r['detail'] for r in db.execute('EXPLAIN QUERY PLAN ' + query)]
