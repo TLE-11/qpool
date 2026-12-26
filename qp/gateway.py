@@ -9,7 +9,7 @@ import time
 import io
 import zstandard
 
-from . import candidates, profiles, openai_account, desktop, switch_history
+from . import candidates, profiles, openai_account, desktop, chat_routing, switch_history
 from .collectors.base import CollectorError
 
 
@@ -223,17 +223,21 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             else:
                 policy = native.account_policy(conn, session, binding, approval=approval,
                                                legacy=bool(legacy_account or switch_legacy_account), migrated=move is not None)
-            # Mark the first non-compaction dispatch, in the receipt transaction.
-            # Keep retries and tools as requests, even across a restart or midnight.
+            # Only the first dispatch counts as a task. Link later requests to
+            # its receipt in the same statement, even after a restart or midnight.
             task = None if path.endswith('/compact') or switch_compact else binding.get('task_id')
+            kind = chat_routing.input_kind(body.get('input'))
             conn.execute('''INSERT INTO requests
                 (id,session,route,account,model,decision,status,started,decision_id,account_id,account_policy,
-                 account_agent,model_group,requested_group,task_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                        CASE WHEN NOT EXISTS (SELECT 1 FROM requests WHERE task_id=?) THEN ? END)''',
+                 account_agent,model_group,requested_group,task_id,followup_of,followup_kind)
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                       CASE WHEN first.id IS NULL THEN t.task END, first.id,
+                       CASE WHEN first.id IS NOT NULL THEN ? END
+                FROM (SELECT ? AS task) t LEFT JOIN requests first ON first.task_id=t.task''',
                 (request_id, session, binding['route'], account.get('label', account['id']), channel['model'],
                  binding['decision'], 'running', started, binding.get('decision_id'), channel['account_id'], policy,
-                 account['agent'], binding.get('model_group'), binding.get('requested_group'), task, task))
+                 account['agent'], binding.get('model_group'), binding.get('requested_group'),
+                 'retry' if kind == 'user' else kind, task))
             if switching:
                 switch_history.committed(conn, session, switching, channel, request_id)
         receipt = request_id
@@ -247,9 +251,13 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             if value:
                 headers[name] = value
         upstream = openai_account.connection(adapter, 180)
+        # Once sending begins, a transport error cannot tell us whether the
+        # provider finished. Only an explicit result can settle this attempt.
+        outcome = 'interrupted'
         upstream.request('POST', path, body=json.dumps(body).encode(), headers=headers)
         response = upstream.getresponse()
         if response.status != 200:
+            outcome = 'failed'
             error = f'上游返回 HTTP {response.status}；请检查账号登录、额度和模型权限'
             handler.respond(response.status if 400 <= response.status < 600 else 502,
                             {'error': {'message': error, 'type': 'upstream_error'}})
@@ -264,6 +272,7 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
             handler.end_headers()
             handler.close_connection = True
             committed = True
+            error = '响应流结束前未确认生成结果，请先核对输出'
             count = 0
             while True:
                 line = response.readline(2 * 1024 * 1024 + 1)
@@ -272,9 +281,9 @@ def handle(handler, path, *, switch_body=None, switch_model=None, switch_turn=No
                 count += len(line)
                 if len(line) > 2 * 1024 * 1024 or count > 32 * 1024 * 1024:
                     raise CollectorError('上游响应超过本地大小限制')
-                if line.startswith(b'data: '):
+                if line.startswith(b'data:'):
                     try:
-                        event = json.loads(line[6:])
+                        event = json.loads(line[5:])
                         if event.get('type') == 'response.completed':
                             result = event.get('response', {})
                             usage = result.get('usage') if isinstance(result.get('usage'), dict) else {}

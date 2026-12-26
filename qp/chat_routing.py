@@ -9,6 +9,19 @@ from . import candidates, desktop, profiles, switch_history
 from .collectors.base import CollectorError
 
 
+def input_kind(items):
+    # Desktop may append catalog or runtime metadata after a tool result.
+    if isinstance(items, list):
+        tail = next((i for i in reversed(items) if isinstance(i, dict)
+                     and i.get('role') not in ('developer', 'system')), {})
+        if tail.get('type') in ('function_call_output', 'custom_tool_call_output',
+                                'computer_call_output', 'tool_search_output') or tail.get('role') == 'tool':
+            return 'tool'
+        if tail.get('role') == 'user' and tail.get('type') in (None, 'message'):
+            return 'user'
+    return 'continuation'
+
+
 def session_id(data):
     sid = data.get('session')
     if not isinstance(sid, str) or not re.fullmatch('[0-9a-f]{16}', sid):

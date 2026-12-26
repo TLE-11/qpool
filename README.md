@@ -137,6 +137,10 @@ of their known resets. No estimate is shown if any required reset is unknown.
 A failed response after a switch leaves the chat on the new account. The
 gateway does not replay the request. Rejections before dispatch include a
 reason and a suggested next step and do not count toward model usage.
+Expand a turn to see its first result and up to four recent retries or
+continuations. The badge reports the latest linked request. A completed
+tool request only confirms that step. If a stream ends without a final
+event, check the chat before submitting again.
 
 In **会话与用量 → 管理聊天**, a connected desktop chat can follow the global
 mode or use native or qpool routing independently. You can also explicitly

@@ -66,11 +66,30 @@ def committed(db, sid, kind, channel, request_id):
                (sid, time.time(), kind, source, channel['account_id'], channel['model'], request_id))
 
 
+FOLLOWUP_LIMIT = 4
+
+
+def _followups(db, sid, entry):
+    # Read only visible turns. Dispatch order is independent of clock skew
+    # and of when each HTTP request entered the local queue.
+    first = entry.pop('request_id')
+    if not first:
+        return
+    rows = db.execute('''
+        SELECT started AS at, followup_kind AS kind, status FROM requests
+        WHERE followup_of=? AND session=? AND account_id=? AND model=?
+        ORDER BY rowid DESC LIMIT ?''', (first, sid, entry['target'], entry['model'], FOLLOWUP_LIMIT + 1)).fetchall()
+    if rows:
+        entry.update(first_status=entry['status'], status=rows[0]['status'],
+                     followups=[dict(r) for r in reversed(rows[:FOLLOWUP_LIMIT])],
+                     more_followups=len(rows) > FOLLOWUP_LIMIT)
+
+
 def recent(db, sid):
     """Keep moves visible even when tool traffic fills the global receipt list."""
     entries = []
     switches = db.execute("""
-        SELECT e.at,e.kind,e.source,e.target,e.model,e.refusal,r.status
+        SELECT e.at,e.kind,e.source,e.target,e.model,e.refusal,r.id,r.status
         FROM switch_events e LEFT JOIN requests r ON r.id=e.request_id AND r.session=e.session
         WHERE e.session=? ORDER BY e.at DESC,e.rowid DESC LIMIT 8""", (sid,))
     for row in switches:
@@ -81,23 +100,25 @@ def recent(db, sid):
             reason = '原订阅额度耗尽，沿用原模型。' if row['kind'] == 'auto' else '手动安排已生效。'
             status, action = row['status'] or 'interrupted', ''
         entries.append(dict(at=row['at'], kind=row['kind'], source=row['source'], target=row['target'],
-                            model=row['model'], status=status, reason=reason, action=action))
+                            model=row['model'], status=status, reason=reason, action=action,
+                            request_id=row['id']))
     # Only the first dispatched request of a user task has a task_id. Never
     # infer a historical move from account names, current settings or prose.
     turns = db.execute("""
-        SELECT r.started,r.account_id,r.model,r.status FROM requests r
+        SELECT r.id,r.started,r.account_id,r.model,r.status FROM requests r
         WHERE r.session=? AND r.task_id IS NOT NULL AND r.started IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM switch_events e WHERE e.request_id=r.id)
         ORDER BY r.rowid DESC LIMIT 8""", (sid,))
     for row in turns:
         entries.append(dict(at=row['started'], kind='request', source=None, target=row['account_id'],
-                            model=row['model'], status=row['status'], reason='', action=''))
+                            model=row['model'], status=row['status'], reason='', action='', request_id=row['id']))
     # Preserve the last switch attempt even in a long chat.
     last_move = entries[0] if entries and entries[0]['kind'] != 'request' else None
     entries = sorted(entries, key=lambda e: e['at'], reverse=True)[:8]
     if last_move and last_move not in entries:
         entries[-1] = last_move
     for entry in entries:
+        _followups(db, sid, entry)
         if entry['status'] == 'failed':
             entry['action'] = '本次生成失败，qpool 未自动重发。请检查登录、额度和模型权限。'
         elif entry['status'] == 'interrupted':
