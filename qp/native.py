@@ -1254,13 +1254,17 @@ class Native:
                           and (protocol_turn or len(users) > binding['user_count'])
                           and (not manual or requested == binding['channel']['model']))
             if may_switch:
-                # Even a fresh snapshot may predate a 429 or interrupted stream.
-                # Failure prompts a poll, never a replay or proof of exhaustion.
+                # Failure warrants a poll, not a replay or proof of exhaustion.
+                # Only a successful task or linked follow-up clears that signal.
+                # Successful compactions and unlinked legacy replies have neither ID.
                 with self.receipts() as conn:
-                    last = conn.execute('''SELECT status FROM requests WHERE session=? AND account_id=?
-                                           AND COALESCE(entry_mode,'qpool')!='native'
-                                           ORDER BY rowid DESC LIMIT 1''', (sid, bound)).fetchone()
-                if last and last['status'] in ('failed', 'interrupted'):
+                    last = conn.execute("""
+                        SELECT status FROM requests
+                        WHERE session=? AND account_id=? AND COALESCE(entry_mode,'qpool')!='native'
+                          AND (status IN ('failed','interrupted')
+                               OR (status='completed' AND (task_id IS NOT NULL OR followup_of IS NOT NULL)))
+                        ORDER BY rowid DESC LIMIT 1""", (sid, bound)).fetchone()
+                if last and last['status'] != 'completed':
                     try:
                         self.refresh(bound)
                     except CollectorError:

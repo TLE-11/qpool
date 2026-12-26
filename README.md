@@ -125,6 +125,12 @@ uses the original model on an eligible subscription. The chat stays there
 when the first account recovers. Unknown quota cannot trigger this switch.
 Automatic switching never transfers an existing chat to a paid API.
 
+After a failed or interrupted request, the next eligible question rechecks
+quota even if context compaction succeeded. A successful same-turn retry
+clears that extra check. If all eligible subscriptions are exhausted and
+their reset times are known, the rejection includes the earliest estimated
+recovery time for the original model. Requests are never replayed by qpool.
+
 The route editor flags models with no second eligible subscription. The warning
 does not block saving. In **会话与用量 → 管理聊天**, the automatic failover
 preview ranks backups for the current model assuming the source is exhausted.
