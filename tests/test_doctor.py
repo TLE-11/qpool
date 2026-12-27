@@ -54,10 +54,48 @@ class DoctorTests(unittest.TestCase):
         self.health.assert_called_once_with(self.root, 8765)
         self.assertIn('未监听', out.getvalue())
         self.assertIn('未发现接入记录', out.getvalue())
+        self.assertIn('~/pools.json', out.getvalue())
+        self.assertIn('~/db', out.getvalue())
+        self.assertIn('qpool web --port 8765', out.getvalue())
         self.assertEqual([], list(self.home.iterdir()))
         with self.assertRaises(SystemExit):
             cli.main(['doctor', '--port', '0'])
         self.assertEqual(1, self.health.call_count)
+
+    def test_effective_paths_dependencies_and_saved_settings_do_not_touch_login(self):
+        self.root.mkdir()
+        config = self.home / 'pools.json'
+        account = {'id': 'sensitive-account', 'agent': 'codex',
+                   'source': {'expected_subject': 'sensitive-subject', 'subject_field': 'id',
+                              'credentials_file': str(self.home / 'auth.json'), 'fields': {}}}
+        config.write_text(json.dumps({'accounts': [account]}))
+        routes = self.root / 'routes.json'
+        routes.write_text('{"routes":[{"id":"sensitive-route"}]}')
+        project = self.home / '.qpool/console/pools.json'
+        project.parent.mkdir(parents=True)
+        project.write_text('sensitive-unselected')
+        with patch('qp.doctor.shutil.which', side_effect=lambda cmd: '/bin/codex' if cmd == 'codex' else None), \
+                patch('qp.profiles.credentials', side_effect=AssertionError), \
+                patch('sqlite3.connect', side_effect=AssertionError):
+            previous = Path.cwd()
+            try:
+                os.chdir(self.home)
+                output = doctor.report()
+            finally:
+                os.chdir(previous)
+        self.assertIn('另有 .qpool/console/pools.json', output)
+        self.assertIn('Codex CLI 已找到', output)
+        self.assertIn('CLIProxyAPI 未找到', output)
+        self.assertIn('已配置 1 个', output)
+        self.assertIn('已保存 1 个', output)
+        self.assertNotIn('sensitive', output)
+        self.assertFalse((self.home / 'db').exists())
+        config.write_text('{"accounts": null}')
+        routes.write_text('{"routes":"sensitive"}')
+        output = doctor.report()
+        self.assertIn('无法确认，请检查账号配置文件', output)
+        self.assertIn('无法确认，请检查 native/routes.json', output)
+        self.assertNotIn('sensitive', output)
 
     def test_legacy_gateway_and_mismatched_config_never_infer_settings(self):
         self.connect()

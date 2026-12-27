@@ -295,7 +295,7 @@ def recovery_sessions(root):
 
 
 def restore(native):
-    from .native import atomic
+    from .native import RecentAccess, atomic
     state = read_state(native.root)
     if not state:
         return status(native)
@@ -368,6 +368,7 @@ def restore(native):
     (native.root / 'desktop.json').unlink()
     (native.root / 'desktop-route.json').unlink(missing_ok=True)
     native.desktop_error = None
+    native.access = RecentAccess()
     return dict(status(native), compatibility_provider=provider_id if recovery_report else None)
 
 

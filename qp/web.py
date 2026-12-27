@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import analytics, candidates, ledger, pools, profiles, routing, desktop, chat_routing, doctor
 from .native import Native
+from . import desktop_switch, gateway
 from .collectors.base import CollectorError
 from .db import Database, default_db_path
 from .tasks import TaskManager, config_revision
@@ -223,13 +224,12 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(500, {"error": "无法读取本地数据，请检查配置和文件权限"})
 
     def do_POST(self):
-        if self.path.startswith('/switch/v1/'):
-            from .desktop_switch import handle
-            handle(self, self.path)
-            return
-        if self.path.startswith(("/v1/", "/legacy/v1/")):
-            from .gateway import handle
-            handle(self, self.path)
+        if self.path.startswith(('/switch/v1/', '/v1/', '/legacy/v1/')):
+            # Capture the activation before any waits. Keep both handlers loaded
+            # with this server version across editable installs and rollbacks.
+            self.access = self.server.console.native.access
+            transport = desktop_switch if self.path.startswith('/switch/v1/') else gateway
+            transport.handle(self, self.path)
             return
         if not self.allowed(True):
             self.respond(403, {"error": "仅允许本机同源控制台请求"})
@@ -283,10 +283,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/desktop/connect":
                 with app.config_lock:
                     result = desktop.connect(app.native)
-            elif path == "/api/desktop/hot-connect":
-                from . import desktop_switch
+            elif path in ("/api/desktop/hot-connect", "/api/desktop/hot-connect-mode"):
+                # Older servers ignore switch_mode. The explicit path must fail
+                # closed there, while old clients keep their historical default.
+                default = 'qpool' if path == "/api/desktop/hot-connect" else None
                 with app.config_lock:
-                    result = desktop_switch.connect(app.native)
+                    result = desktop_switch.connect(app.native, data.get('switch_mode', default))
             elif path == "/api/desktop/control/install":
                 from . import control
                 with app.config_lock:
@@ -298,7 +300,6 @@ class Handler(BaseHTTPRequestHandler):
                 from . import control
                 result = control.queue_claim(app.native, data, self.headers)
             elif path == "/api/desktop/mode":
-                from . import desktop_switch
                 with app.config_lock:
                     result = desktop_switch.set_mode(app.native, data.get('mode'))
             elif path == "/api/desktop/restore":

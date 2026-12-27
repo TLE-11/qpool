@@ -198,6 +198,33 @@ class Adapter:
                 shutil.rmtree(self.root)
 
 
+class RecentAccess:
+    """Only keep this activation's last user receipt ID for each entry point."""
+    def __init__(self):
+        self.epoch = secrets.token_hex(12)
+        self.latest = {}
+        self.lock = threading.Lock()
+
+    def record(self, entry, started, receipt):
+        with self.lock:
+            if entry not in self.latest or started >= self.latest[entry][0]:
+                self.latest[entry] = (started, receipt)
+
+    def snapshot(self, db):
+        with self.lock:
+            latest = self.latest.copy()
+        result = {}
+        for entry, (_, receipt) in latest.items():
+            # Read the final outcome from the receipt, even if it has fallen
+            # outside the session list. No replay of old receipts on restart.
+            row = db.execute('''SELECT session,started,account,account_id,model,actual_model,status,
+                                COALESCE(entry_mode,'qpool') AS mode FROM requests WHERE id=?''',
+                             (receipt,)).fetchone()
+            if row:
+                result[entry] = dict(row)
+        return result
+
+
 class Native:
     def __init__(self, db_path, lock):
         self.db_path = Path(db_path)
@@ -288,6 +315,7 @@ class Native:
         # Grants are invalidated on restart until user enables a route again.
         self.grant = None
         self.active = None
+        self.access = RecentAccess()
         self.audit_error = None
         self.desktop_error = None
 
@@ -646,6 +674,8 @@ class Native:
                             conn.execute('UPDATE legacy_migrations SET route=? WHERE route=?', (new_hash, old_hash))
                             self.active = route
                             desktop.persist_route(self)
+                        if old_hash != new_hash:
+                            self.access = RecentAccess()
                     except Exception:
                         self.active = old
                         for path, content in before.items():
@@ -729,6 +759,7 @@ class Native:
                 return self.status()
             self.active = route
             self.grant = secrets.token_urlsafe(32)
+            self.access = RecentAccess()
             self.write_entry()
             desktop.persist_route(self)
             self.desktop_error = None
@@ -757,6 +788,7 @@ class Native:
     def disable(self):
         self.grant = None
         self.active = None
+        self.access = RecentAccess()
         self.bindings.clear()
         (self.root / 'entry.json').unlink(missing_ok=True)
         (self.root / 'desktop-route.json').unlink(missing_ok=True)
@@ -798,6 +830,7 @@ class Native:
     def status(self):
         active = self.active
         with self.receipts() as conn:
+            access = self.access.snapshot(conn)
             rows = [dict(row) for row in conn.execute('SELECT * FROM requests ORDER BY started DESC LIMIT 100')]
             # Old streams could fail after a successful move. The old text
             # contradicted the recorded account policy. Leave stored rows intact.
@@ -814,7 +847,7 @@ class Native:
         for ident, (process, since) in list(self.logins.items()):
             if process.poll() is None and time.monotonic() - since > 600:
                 process.terminate()
-        return {'routes': self.data()['routes'], 'active': active, 'audit_error': self.audit_error,
+        return {'routes': self.data()['routes'], 'active': active, 'access': access, 'audit_error': self.audit_error,
                 'active_revision': digest(json.dumps(active, sort_keys=True)) if active else None,
                 'entry_command': shlex.quote(str(self.root / 'codex-qpool')) if active else None,
                 'codex_installed': bool(shutil.which('codex')),
@@ -1058,6 +1091,9 @@ class Native:
     def select(self, body, headers, compact=False, legacy_account=None, protocol_turn=None,
                preselect=False, defer_migration=False):
         """Pin tool continuations; never silently replay a request on another model."""
+        # Only new decisions carry this activation's marker. A retry reuses
+        # the original binding even if an edit has updated its route revision.
+        epoch = self.access.epoch
         route = self.active
         if not route:
             raise CollectorError("Codex 入口已停用，请在控制台启用路由")
@@ -1194,7 +1230,7 @@ class Native:
                                             target=migration['target'])
                     raise
                 moved = dict(binding, turn=turn, user_count=len(users), channel=channel,
-                             task_id=secrets.token_hex(12), model_group='retained', requested_group=None,
+                             task_id=secrets.token_hex(12), access_epoch=epoch, model_group='retained', requested_group=None,
                              decision='已授权原地迁移：保留历史与原模型，执行账号切至目标订阅', decision_id=None)
                 moved.pop('control_token', None)
                 if preselect or defer_migration:
@@ -1293,7 +1329,7 @@ class Native:
                         raise
                     # Preparation is not a move. Record success only on dispatch.
                     return dict(turn=turn, user_count=len(users), channel=target, route=route['name'],
-                                task_id=secrets.token_hex(12), model_group='retained', requested_group=None,
+                                task_id=secrets.token_hex(12), access_epoch=epoch, model_group='retained', requested_group=None,
                                 decision='订阅额度已耗尽，自动切换账号并沿用原模型',
                                 decision_id=judgment['id'] if judgment else None,
                                 auto_move={'source': digest(json.dumps(binding, sort_keys=True)),
@@ -1307,7 +1343,7 @@ class Native:
             actual_group = 'regular' if group == 'regular' and selected['id'] in route['regular'] else 'primary'
             binding = {'turn': turn, 'user_count': len(users), 'channel': selected, 'decision': why, 'route': route['name'],
                        'decision_id': judgment['id'] if judgment else None, 'task_id': secrets.token_hex(12),
-                       'requested_group': None if manual else group,
+                       'access_epoch': epoch, 'requested_group': None if manual else group,
                        'model_group': 'retained' if manual else actual_group}
             if automatic_account:
                 binding['automatic_account'] = True
@@ -1423,7 +1459,7 @@ provider = {'name':'qpool', 'base_url':'http://127.0.0.1:%s/v1' % entry['port'],
             'wire_api':'responses', 'requires_openai_auth':False, 'supports_websockets':False,
             'env_key':'QPOOL_ACCESS_TOKEN', 'request_max_retries':0, 'stream_max_retries':0}
 # JSON strings are also TOML strings; inline table syntax differs for separators.
-value = '{' + ','.join(k + '=' + json.dumps(v) for k,v in provider.items()) + '}'
+value = '{' + ','.join(k + '=' + json.dumps(v) for k,v in provider.items()) + ',http_headers={"X-Qpool-Entry"="cli"}}'
 args = [entry['codex'], '--no-daemon', '-c', 'model_provider="qpool"', '-c', 'model_providers.qpool='+value,
         '-c', 'model="qpool-auto"', '-c', 'model_reasoning_effort="medium"',
         '-c', 'model_catalog_json='+json.dumps(str(root / 'catalog.json'))]

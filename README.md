@@ -66,11 +66,16 @@ settings or calling a model. Use `--port` to check a specific local port.
 2. In **Routing plans**, select model-based judgment, configure the regular and
    primary groups, and choose the decision model and account order. Enable API
    billing only if you want the route to use it.
-3. In **Agent access**, enable the plan and connect the Codex desktop app, or
-   use the generated CLI entry. Desktop setup backs up the configuration before
-   changing it; restart the app to load the entry.
-4. Start a new Codex session with `qpool auto` and work as usual.
-5. In **Sessions and usage**, inspect the routing decision and execution record.
+3. In **Agent access**, enable the plan and open a new Codex CLI chat or copy
+   the dedicated command. Send a question yourself. The plan's quota and billing
+   settings apply. This leaves desktop settings unchanged.
+4. Check the latest request for each entry in **Agent access**. The home page
+   waits for a completed qpool request from the dedicated CLI or desktop switch
+   entry. **Sessions and usage** has the detailed history.
+5. Desktop setup is optional. Choose native passthrough or qpool as the initial
+   default and reload Codex when ready. To try one desktop chat, choose native
+   passthrough, send a question, then enable qpool for that chat in **Manage chat**.
+   Passthrough still uses the local gateway.
 
 See the [local console guide](docs/local-console.md) for account setup, existing
 chat access, and restoring the original Codex configuration.
